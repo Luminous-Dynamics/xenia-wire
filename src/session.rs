@@ -1490,8 +1490,7 @@ mod tests {
     #[test]
     fn consent_fingerprint_verification_masks_expired_previous_key_without_tick() {
         let grace = Duration::from_millis(10);
-        let mut session =
-            Session::with_source_id([9; 8], 0x14).with_rekey_grace(grace);
+        let mut session = Session::with_source_id([9; 8], 0x14).with_rekey_grace(grace);
         session
             .install_key([0xE5; 32])
             .expect("initial key");
@@ -1514,7 +1513,11 @@ mod tests {
             !session.verify_fingerprint_either_epoch(request_id, &old_fingerprint),
             "expired previous fingerprint must not verify without an explicit tick"
         );
-        assert!(session.prev_keys.len() == 1, "read-only verify must not mutate storage");
+        assert_eq!(
+            session.prev_keys.len(),
+            1,
+            "read-only verify must not mutate storage"
+        );
     }
 
     #[test]
