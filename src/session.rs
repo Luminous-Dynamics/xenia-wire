@@ -131,7 +131,7 @@ pub struct Session {
     /// It is not transmitted in the nonce. Rekey fails closed rather than
     /// wrapping this generation and risking traffic-key reuse.
     current_key_epoch: u32,
-    /// Consent ceremony state (draft-03 §12). Only enforced when the
+    /// Consent ceremony state (draft-04 §12). Only enforced when the
     /// `consent` feature is compiled in.
     #[cfg(feature = "consent")]
     consent_state: crate::consent::ConsentState,
@@ -146,7 +146,7 @@ pub struct Session {
     /// The last observed `approved` decision for `active_request_id`,
     /// if any. `Some(true)` in `Approved`; `Some(false)` in `Denied`;
     /// `None` otherwise. Enables detection of contradictory responses
-    /// (SPEC draft-03 §12.6 / `ConsentViolation::ContradictoryResponse`).
+    /// (SPEC draft-04 §12.6 / `ConsentViolation::ContradictoryResponse`).
     #[cfg(feature = "consent")]
     last_response_approved: Option<bool>,
 }
@@ -326,7 +326,7 @@ impl Session {
         self.key_established_at
     }
 
-    /// Current consent ceremony state (SPEC draft-03 §12).
+    /// Current consent ceremony state (SPEC draft-04 §12).
     ///
     /// Only available when the `consent` feature is enabled.
     #[cfg(feature = "consent")]
@@ -335,7 +335,7 @@ impl Session {
     }
 
     /// Derive the 32-byte session fingerprint for a given `request_id`
-    /// (SPEC draft-03 §12.3.1).
+    /// (SPEC draft-04 §12.3.1).
     ///
     /// The fingerprint is HKDF-SHA-256 over the current effective AEAD traffic key:
     ///
@@ -397,7 +397,7 @@ impl Session {
 
     /// Probe the current and all retained previous-generation effective
     /// traffic keys for a fingerprint match against `claimed` (SPEC
-    /// draft-03 §12.3.1 rekey interaction).
+    /// draft-04 §12.3.1 rekey interaction).
     ///
     /// When previous-generation keys are present (i.e. we are within
     /// one or more rekey grace windows), this function derives fingerprints
@@ -442,7 +442,7 @@ impl Session {
 
     /// Sign a [`crate::consent::ConsentRequestCore`] after injecting the session
     /// fingerprint derived from this session's state and the core's
-    /// `request_id` (SPEC draft-03 §12.3 / §12.3.1).
+    /// `request_id` (SPEC draft-04 §12.3 / §12.3.1).
     ///
     /// The caller constructs a `ConsentRequestCore` with any
     /// `session_fingerprint` value (the helper overwrites it). On the
@@ -485,7 +485,7 @@ impl Session {
     }
 
     /// Verify a [`crate::consent::ConsentRequest`] against this session's fingerprint
-    /// AND the requester's public key (SPEC draft-03 §12.3.1).
+    /// AND the requester's public key (SPEC draft-04 §12.3.1).
     ///
     /// Returns `true` iff:
     ///
@@ -557,7 +557,7 @@ impl Session {
     /// [`Self::verify_consent_request`] (and siblings) for the
     /// standard verification path.
     ///
-    /// # Transition table (SPEC draft-03 §12.6)
+    /// # Transition table (SPEC draft-04 §12.6)
     ///
     /// `LegacyBypass` is **sticky** — every event is a no-op, state
     /// stays `LegacyBypass`. The caller opts into ceremony mode at
