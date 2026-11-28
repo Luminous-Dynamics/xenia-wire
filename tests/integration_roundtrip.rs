@@ -12,8 +12,8 @@ use xenia_wire::{
 fn paired_sessions(key: [u8; 32]) -> (Session, Session) {
     let mut sender = Session::with_source_id([0x11; 8], 0x42);
     let mut receiver = Session::with_source_id([0x11; 8], 0x42);
-    sender.install_key(key);
-    receiver.install_key(key);
+    sender.install_key(key).expect("test key installation");
+    receiver.install_key(key).expect("test key installation");
     (sender, receiver)
 }
 
