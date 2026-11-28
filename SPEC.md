@@ -187,14 +187,19 @@ be constructed as follows:
   > byte 6.
 
   The counter starts at `0` when a key is installed and increments
-  by 1 on each seal. It resets to `0` on rekey (see §6.4).
+  by 1 on each seal. It resets to `0` on rekey (see §6.4). The
+  effective AEAD traffic key is generation-scoped as specified in
+  §6.4; reusing the same installed base-key bytes in a later generation
+  does not reuse the earlier effective AEAD key.
 
 ### 3.1 Uniqueness requirement
 
-For a given session key, each nonce MUST be unique. A nonce reuse
-under ChaCha20-Poly1305 catastrophically breaks confidentiality and
-integrity (the same key-nonce pair encrypting two plaintexts yields
-the key from the XOR of the ciphertexts).
+For a given **effective AEAD traffic key**, each nonce MUST be unique.
+A nonce reuse under ChaCha20-Poly1305 catastrophically breaks
+confidentiality and integrity (the same key-nonce pair encrypting two
+plaintexts reveals the XOR of the plaintexts). The 32-byte key supplied
+to `Session::install_key` is a base key; §6.4 defines the effective
+traffic key used by ChaCha20-Poly1305.
 
 The nonce layout ensures uniqueness as long as:
 
@@ -203,8 +208,8 @@ The nonce layout ensures uniqueness as long as:
 2. `epoch` is random per session (further defense against accidental
    `source_id` collision).
 3. The session-global `sequence` counter is monotonic on the sender.
-4. The 32-bit sequence does not wrap under a single key.
-   Implementations MUST enforce this boundary. Concretely:
+4. The 32-bit sequence does not wrap under a single effective traffic
+   key. Implementations MUST enforce this boundary. Concretely:
    - Valid sequence values encoded in the nonce are the 2³²
      distinct values in `0..=2³²-1`.
    - Sealing a payload that consumes sequence `2³²-1` (the maximum
@@ -434,8 +439,16 @@ that does not reset the counter.
 ### 6.1 Installation
 
 A session has no key initially. `Session::install_key(key)`
-(Rust reference) installs a 32-byte ChaCha20-Poly1305 key. The
-session's nonce counter resets to `0` on installation.
+(Rust reference) installs a 32-byte base key. The first installation is
+generation 0 and uses that base key directly as the effective AEAD key.
+Each later distinct installation advances the internal key generation
+and uses the generation-specific traffic-key schedule in §6.4. Installing
+the currently active byte-identical base key is a no-op. The nonce counter
+starts at `0` for each new generation.
+
+The method returns `KeyEpochExhausted` without changing session state if
+the internal generation would wrap. The caller must terminate the session
+and establish a fresh authenticated session rather than reusing a generation.
 
 Before a key is installed, seal and open MUST fail:
 
@@ -445,18 +458,25 @@ Before a key is installed, seal and open MUST fail:
 
 ### 6.2 Rekey
 
-Subsequent calls to `install_key(new_key)` perform a rekey:
+Subsequent distinct calls to `install_key(new_key)` perform a rekey:
 
-1. The existing key is moved to `prev_key`.
-2. `prev_key_expires_at` is set to `now + rekey_grace` (default
+1. The existing base key and its generation are moved to the previous-key
+   grace set.
+2. The previous entry's expiry is set to `now + rekey_grace` (default
    5 seconds; implementation-configurable).
-3. The new key becomes current.
-4. The nonce counter resets to `0`.
+3. The checked internal key generation advances by one.
+4. The new base key becomes current and its effective AEAD traffic key is
+   derived using §6.4.
+5. The nonce counter resets to `0`.
 
-During the grace window, the receiver tries AEAD verification
-with the current key first; if that fails, it tries the previous
-key. This allows in-flight envelopes sealed under the old key to
-continue opening successfully for the grace duration.
+During the grace window, the receiver tries the current generation's
+effective key first; if that fails, it tries each retained previous base
+key with the generation attached to that entry. This lets in-flight old
+envelopes continue opening without allowing an expired historical base key
+to recreate its former effective AEAD key when reinstalled later. Both
+peers must advance generations through the same authenticated rekey sequence;
+a generation mismatch fails authentication rather than silently falling back
+to the raw base key.
 
 ### 6.3 Previous-key expiry
 
@@ -472,12 +492,41 @@ either is acceptable as long as the expiry deadline is respected.
 
 ### 6.4 Nonce counter reset
 
-The nonce counter resets to `0` on rekey. This is safe because
-the AEAD nonce includes the `epoch` byte (unchanged across rekey)
-and the per-session `source_id` — both of which are stable across
-rekey — combined with a new key. The same nonce under a different
-key produces a different ciphertext, so there is no nonce-reuse
-attack across rekey.
+The nonce counter resets to `0` on rekey, but the effective AEAD
+key must also change. The nonce's random `epoch` byte and `source_id`
+remain stable across a rekey, so they do not themselves prevent reuse
+of a historical base key.
+
+The reference key schedule is:
+
+```text
+effective_key(base_key, key_generation):
+  if key_generation == 0:
+    base_key
+  else:
+    BLAKE3_derive_key(
+      context = "xenia-wire/session-aead-key-epoch/v1",
+      input = base_key[32] || key_generation_u32_be[4]
+    )
+```
+
+The generation is the checked, monotonically increasing internal
+`current_key_epoch`; it is also used to scope replay-window state.
+It is not added to the 12-byte nonce. The receiver derives with the
+generation associated with whichever current/previous base key verifies.
+Consequently K1 at generation 0, K2 at generation 1, and K1 reinstalled
+at generation 2 use three distinct effective AEAD keys, even though the
+wire nonce bytes may repeat after the counter resets.
+
+Generation zero intentionally preserves the existing handshake-established
+initial-key vectors. This schedule changes rekey ciphertexts: both endpoints
+must implement it and follow the same authenticated rekey sequence. It does
+not by itself prevent nonce reuse after process restart, VM snapshot rollback,
+cloning a live session, or restoring an old `source_id`/generation tuple.
+Those cases still require a fresh authenticated session or independently
+rollback-resistant generation state (see the broader nonce-uniqueness
+proof obligation in issue #75). Direction-separated keys remain a separate
+requirement.
 
 ---
 
