@@ -1,0 +1,137 @@
+{
+  "schema": "xenia-wire-benchmark-preregistration-v1",
+  "id": "XW-KPID-001",
+  "title": "Draft-05 authenticated opaque key-phase selector",
+  "status": "preregistered_unmeasured",
+  "subject": {
+    "repository": "Luminous-Dynamics/xenia-wire",
+    "branch": "research/xenia-key-phase-selector-draft05-v0.1",
+    "issue": 123,
+    "comparison": "Draft-04 bounded previous-key trial lookup versus draft-05 KPID indexed lookup",
+    "no_production_implementation_yet": true
+  },
+  "hypothesis": [
+    "KPID permits selection of exactly one candidate generation key independent of retained-key count.",
+    "Unknown and expired KPID paths perform one dummy-key AEAD attempt and do not fall back to scanning.",
+    "Delayed envelopes from any unexpired generation remain acceptable and replay windows remain generation-scoped.",
+    "The 16-byte selector overhead is acceptable relative to key-selection and verification latency savings."
+  ],
+  "candidate": {
+    "selector": "128-bit opaque KPID",
+    "derivation_context": "xenia-wire/key-phase-selector-key/v1",
+    "derivation_input": "effective generation traffic key plus canonical profile/session/lane/direction context",
+    "header": "KPID[16] || nonce[12] || ciphertext || tag[16]",
+    "aad": "fixed profile/domain marker || KPID || nonce || interpretation-critical header fields",
+    "selection": "expected O(1) session/lane/direction map lookup",
+    "unknown_selector": "one per-session dummy-key AEAD attempt; generic failure; no scan",
+    "fallback": "forbidden across draft-05 to draft-04"
+  },
+  "workload": {
+    "retained_previous_generations": [
+      0,
+      1,
+      4,
+      16,
+      32,
+      64,
+      128,
+      256
+    ],
+    "lookup_cases": [
+      "current_key",
+      "newest_previous",
+      "oldest_previous",
+      "unknown",
+      "expired",
+      "corrupted_tag",
+      "malformed_header"
+    ],
+    "payload_bytes": [
+      64,
+      1024,
+      4096,
+      65536
+    ],
+    "operations": [
+      "open_only",
+      "seal_plus_open",
+      "key_install_and_collision_preflight",
+      "expiry_reap",
+      "reorder_and_replay_trace"
+    ],
+    "reorder_grace_profiles": [
+      "in_order",
+      "p99_delay_within_grace",
+      "oldest_generation_within_grace",
+      "after_grace_expiry",
+      "two_generation_reorder",
+      "bursty_rekey"
+    ]
+  },
+  "metrics": [
+    "open_latency_p50_p95_p99_p999",
+    "AEAD_attempts_per_envelope",
+    "selector_index_lookup_latency",
+    "selector_collision_check_install_latency",
+    "key_install_preflight_latency",
+    "CPU_cycles_per_open_if_available",
+    "allocations_per_open_if_available",
+    "memory_bytes_per_retained_generation",
+    "envelope_overhead_bytes",
+    "unknown_selector_latency_distribution",
+    "expired_selector_latency_distribution",
+    "delayed_envelope_acceptance_rate_within_grace",
+    "expired_envelope_acceptance_count",
+    "duplicate_replay_acceptance_count",
+    "downgrade_or_fallback_acceptance_count"
+  ],
+  "correctness_targets": {
+    "recognized_kpid_aead_attempts": 1,
+    "unknown_or_expired_kpid_aead_attempts": 1,
+    "fallback_scans": 0,
+    "accepted_selector_collisions": 0,
+    "accepted_expired_generations": 0,
+    "evicted_live_generations": 0,
+    "replay_window_aliases": 0,
+    "downgrade_acceptances": 0,
+    "cross_lane_or_direction_aliases": 0
+  },
+  "provisional_performance_targets": {
+    "p99_selection_plus_aead_regression_vs_one_key_draft04_fraction": 0.05,
+    "condition": "same runner/compiler/payload/grace semantics; report confidence intervals and raw samples",
+    "measured": false
+  },
+  "collision_analysis": {
+    "selector_bits": 128,
+    "maximum_live_previous_generations": 256,
+    "assumed_uniform_outputs": true,
+    "pair_collision_probability_approx": "32640 divided by 2^128, approximately 2^-113",
+    "installation_collision_check_required": true,
+    "sixty_four_bit_rejected_reason": "approximately 2^-49 within-session collision bound at 256 generations"
+  },
+  "controls": [
+    "Same exact CPU, compiler, target features, power mode and affinity.",
+    "Same AEAD implementation and payload bytes for both arms.",
+    "Retain raw Criterion output and exact commit hashes.",
+    "At least 30 independent samples per case; publish confidence intervals.",
+    "Measure lookup, AEAD and end-to-end open separately.",
+    "Separate debug/diagnostic builds from optimized performance builds.",
+    "Exercise cold and warm caches, but do not mix the results.",
+    "Do not compare simulated or in-memory lookup throughput to production networking."
+  ],
+  "claim_boundaries": [
+    "No draft-05 implementation or measurement exists yet.",
+    "KPID does not provide traffic-key direction separation; #78 remains authoritative.",
+    "KPID does not solve nonce uniqueness, restart rollback, VM snapshot rollback or session cloning; #75 remains authoritative.",
+    "A dummy-key AEAD attempt does not by itself prove constant-time behavior.",
+    "Opaque KPID still reveals observable rekey changes and same-session message linkage.",
+    "No exactly-once effect, authorization or application-observation claim follows from KPID."
+  ],
+  "references": [
+    "RFC 9001 Section 6",
+    "RFC 8446 Sections 4.6.3 and 7.2",
+    "xenia-wire#75",
+    "xenia-wire#78",
+    "xenia-wire#122"
+  ]
+}
