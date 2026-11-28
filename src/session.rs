@@ -223,9 +223,9 @@ impl Session {
     /// Preflight a key installation without changing any session state.
     ///
     /// Multi-lane callers should run this for every lane before installing any
-    /// key, so generation exhaustion cannot leave a partially rekeyed session.
-    /// Call `install_key` immediately after preflight while retaining exclusive
-    /// access to all affected sessions.
+    /// key, so generation exhaustion or previous-key-history capacity cannot
+    /// leave a partially rekeyed session. Call `install_key` immediately
+    /// after preflight while retaining exclusive access to all affected sessions.
     pub fn preflight_install_key(&self, key: &[u8; 32]) -> Result<(), WireError> {
         if self
             .session_key
@@ -263,8 +263,9 @@ impl Session {
     /// Their own generation is retained so in-flight old-key envelopes can
     /// still open using the exact old derived traffic key.
     ///
-    /// Returns `KeyEpochExhausted` without mutating session state rather than
-    /// wrapping the generation and risking traffic-key reuse.
+    /// Returns `KeyEpochExhausted` or `PreviousKeyCapacityExceeded` without
+    /// mutating session state. A new rekey never wraps its generation or
+    /// evicts a still-valid previous key to make room.
     pub fn install_key(&mut self, key: [u8; 32]) -> Result<(), WireError> {
         // Preserve #121's active-key no-op before the general generation preflight.
         if self
