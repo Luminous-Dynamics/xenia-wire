@@ -166,7 +166,9 @@ fn run_vector(path: &Path) {
             other
         ),
     };
-    session.install_key([0x42; 32]).expect("test key installation");
+    session
+        .install_key([0x42; 32])
+        .expect("test key installation");
     assert_eq!(
         session.consent_state(),
         initial,
