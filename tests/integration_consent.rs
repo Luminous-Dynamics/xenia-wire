@@ -41,8 +41,8 @@ fn paired_sessions(key: [u8; 32]) -> (Session, Session) {
         .with_source_id([0x77; 8], 0xAB)
         .require_consent(true)
         .build();
-    sender.install_key(key);
-    receiver.install_key(key);
+    sender.install_key(key).expect("test key installation");
+    receiver.install_key(key).expect("test key installation");
     (sender, receiver)
 }
 
@@ -421,9 +421,8 @@ fn verify_probes_prev_key_during_rekey_grace() {
         .with_source_id([0x88; 8], 0x01)
         .require_consent(true)
         .build();
-    sender.install_key(original_key);
-    receiver.install_key(original_key);
-
+    sender.install_key(original_key).expect("test key installation");
+    receiver.install_key(original_key).expect("test key installation");
     // Sender signs a ConsentRequest under the original key.
     let tech_sk = new_signing_key();
     let request = make_request(&sender, &tech_sk, REQUEST_ID);
@@ -449,7 +448,7 @@ fn verify_probes_prev_key_during_rekey_grace() {
         .require_consent(true)
         .with_rekey_grace(std::time::Duration::from_millis(1))
         .build();
-    receiver2.install_key(original_key);
+    receiver2.install_key(original_key).expect("test key installation");
     receiver2.install_key([0x99; 32]);
     std::thread::sleep(std::time::Duration::from_millis(5));
     receiver2.tick();
