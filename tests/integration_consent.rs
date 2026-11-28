@@ -408,7 +408,8 @@ fn higher_request_id_after_terminal_starts_fresh_ceremony() {
 fn historical_base_key_reactivation_changes_consent_session_fingerprint() {
     let key_one = [0x44; 32];
     let key_two = [0x55; 32];
-    let mut session = Session::with_source_id([0x91; 8], 0xA4)
+    let mut session = Session::builder()
+        .with_source_id([0x91; 8], 0xA4)
         .with_rekey_grace(std::time::Duration::ZERO)
         .require_consent(true)
         .build();
