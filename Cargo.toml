@@ -1,6 +1,6 @@
 [package]
 name = "xenia-wire"
-version = "0.2.0-alpha.9"
+version = "0.2.0-alpha.10"
 edition = "2024"
 rust-version = "1.94"
 authors = ["Tristan Stoltz <tristan.stoltz@evolvingresonantcocreationism.com>"]
@@ -120,6 +120,11 @@ rand_core = "0.10"
 
 [[bench]]
 name = "seal_open_throughput"
+harness = false
+required-features = ["reference-frame"]
+
+[[bench]]
+name = "key_epoch_rekey"
 harness = false
 required-features = ["reference-frame"]
 
