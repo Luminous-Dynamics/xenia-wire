@@ -6,7 +6,8 @@
 //! A [`Session`] holds the minimum state required to seal and open AEAD
 //! envelopes for a single logical stream:
 //!
-//! - the current 32-byte ChaCha20-Poly1305 key,
+//! - the current 32-byte installed base key plus its cached, generation-specific
+//!   ChaCha20-Poly1305 traffic key,
 //! - an optional previous key with a grace period so in-flight envelopes
 //!   sealed under the old key still verify after rekey,
 //! - a per-session random 8-byte `source_id` and 1-byte `epoch` that
@@ -24,8 +25,9 @@
 //!   caller ships them over TCP / WebSocket / QUIC / UDP / IPFS / bytes
 //!   on a napkin.
 //! - **Session lifecycle**: connecting, authenticating, closing — all
-//!   application concerns. `Session` has no state machine; `install_key`
-//!   is idempotent and `seal` / `open` simply fail when no key is present.
+//!   application concerns. The installed key is a base key; the effective AEAD
+//!   key is generation-scoped. A repeated active base key is a no-op, while
+//!   reactivating an older base key creates a fresh internal generation.
 
 use std::time::Duration;
 
