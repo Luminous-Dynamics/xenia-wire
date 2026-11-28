@@ -35,7 +35,9 @@ fn paired_sessions(generation: u32) -> (Session, Session) {
     for epoch in 0..=generation {
         let key = key_for_generation(epoch);
         sender.install_key(key).expect("sender key installation");
-        receiver.install_key(key).expect("receiver key installation");
+        receiver
+            .install_key(key)
+            .expect("receiver key installation");
     }
     (sender, receiver)
 }
@@ -51,8 +53,7 @@ fn bench_steady_state(c: &mut Criterion) {
                 BenchmarkId::new("seal", format!("gen{generation}_{size}B")),
                 |b| {
                     b.iter(|| {
-                        let sealed =
-                            seal_frame(black_box(&payload), &mut sender).expect("seal");
+                        let sealed = seal_frame(black_box(&payload), &mut sender).expect("seal");
                         black_box(sealed);
                     });
                 },
@@ -86,9 +87,7 @@ fn bench_generation_install(c: &mut Criterion) {
                 session
             },
             |mut session| {
-                session
-                    .install_key([0x32; 32])
-                    .expect("rekey key install");
+                session.install_key([0x32; 32]).expect("rekey key install");
                 black_box(session);
             },
             BatchSize::SmallInput,
