@@ -100,9 +100,8 @@ use xenia_wire::{Session, seal_frame, open_frame, Frame};
 let key = [0xAB; 32];
 let mut sender = Session::new();
 let mut receiver = Session::new();
-sender.install_key(key);
-receiver.install_key(key);
-
+sender.install_key(key).expect("initial session key");
+receiver.install_key(key).expect("initial session key");
 // Seal a frame on the sender side.
 let frame = Frame {
     frame_id: 1,
