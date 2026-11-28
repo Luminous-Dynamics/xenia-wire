@@ -55,9 +55,9 @@
       0,
       1,
       32,
+      64,
       128,
-      512,
-      1024
+      256
     ]
   },
   "correctness": {
@@ -93,7 +93,8 @@
     "No benchmark result is claimed by this preregistration.",
     "The live-session generation KDF does not solve process restart, VM snapshot rollback, cloned-session state or cross-direction traffic-key reuse.",
     "BLAKE3 derivation is an engineering key schedule, not a proof of ChaCha20-Poly1305 or BLAKE3 cryptographic security.",
-    "Both peers must follow the same authenticated rekey generation sequence."
+    "Both peers must follow the same authenticated rekey generation sequence.",
+    "The implementation rejects a new rekey at 256 live previous generations; it does not shorten the grace period by evicting still-live keys."
   ],
   "related": [
     "xenia-wire#75",
@@ -155,7 +156,7 @@
       "name": "previous-key-history-capacity",
       "expected": "FailClosedWithoutMutation",
       "assert": [
-        "capacity_is_1024",
+        "capacity_is_256",
         "new_rekey_rejected_when_all_entries_live",
         "no_still_valid_key_evicted",
         "active_key_and_nonce_unchanged",
