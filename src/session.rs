@@ -1147,9 +1147,8 @@ mod tests {
         let key = [0x44; 32];
         let mut sender = Session::with_source_id([7; 8], 0xA1);
         let mut receiver = Session::with_source_id([7; 8], 0xA1);
-        sender.install_key(key);
-        receiver.install_key(key);
-
+        sender.install_key(key).expect("test key installation");
+        receiver.install_key(key).expect("test key installation");
         let first = sender.seal(b"first", 0x10).unwrap();
         assert_eq!(u32::from_le_bytes(first[8..12].try_into().unwrap()), 0);
         assert_eq!(receiver.open(&first).unwrap(), b"first");
@@ -1161,9 +1160,8 @@ mod tests {
         // A duplicate install must be a true no-op on both sealing and
         // receiving peers. In particular, it must not create a new replay
         // epoch for ciphertext authenticated by the same key.
-        sender.install_key(key);
-        receiver.install_key(key);
-
+        sender.install_key(key).expect("test key installation");
+        receiver.install_key(key).expect("test key installation");
         assert_eq!(sender.nonce_counter(), 1);
         assert_eq!(sender.current_key_epoch, 0);
         assert!(sender.prev_keys.is_empty());
