@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-alpha.10] — 2026-11-28
+
+### Security
+
+- **Derive effective AEAD traffic keys per rekey generation.** The generation-zero key remains byte-identical for existing initial-session vectors. Every later key installation derives a generation-specific ChaCha20-Poly1305 key from the installed base key and checked internal generation, preventing historical base-key reactivation from recreating an earlier `(key, nonce)` pair within one live Session history.
+- Consent/session fingerprints now bind to the effective generation-specific traffic key, preventing historical fingerprint resurrection after K1 → K2 → K1.
+- Rekey generation exhaustion returns `WireError::KeyEpochExhausted` without mutating the active key or nonce counter.
+
+### Changed
+
+- `Session::install_key` now returns `Result<(), WireError>`; in-repository native, WASM, test, example and fuzz callsites handle the result.
+- Bump the protocol document to draft-04. The envelope and nonce layouts remain unchanged, but both peers must implement the same generation schedule; post-rekey draft-03/draft-04 interoperability is not supported.
+
+### Added
+
+- Historical-key reactivation, duplicate-current-key-after-rekey, consent-fingerprint non-resurrection and generation-exhaustion regressions.
+- A Criterion benchmark for generation 0/1/8/64 steady-state seal/open plus one-time key installation, with a separate preregistered, unmeasured matrix.
+
 ## [0.2.0-alpha.9] — 2026-07-18
 
 ### Security
