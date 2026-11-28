@@ -1,17 +1,19 @@
-# Xenia Wire Protocol — Specification draft-03
+# Xenia Wire Protocol — Specification draft-04
 
-> **Status**: draft-03 (2026-04-18). Corresponds to `xenia-wire
-> 0.2.0-alpha.1` on crates.io. **Breaking wire change** — the signed
-> canonical bodies of `ConsentRequest`, `ConsentResponse`, and
-> `ConsentRevocation` all gained a mandatory 32-byte
-> `session_fingerprint` field. draft-02r2 and draft-03 peers cannot
-> verify each other's signed consent messages. The underlying envelope
-> layout (§1–§11) is unchanged.
+> **Status**: draft-04 (2026-11-28). Corresponds to `xenia-wire
+> 0.2.0-alpha.10` (pre-release). **Breaking rekey key-schedule change** —
+> the installed 32-byte session key is now a base key; after generation
+> zero, the effective ChaCha20-Poly1305 traffic key is derived from the
+> base key and a checked rekey generation. The envelope layout and 12-byte
+> nonce are unchanged, but draft-03 peers cannot open draft-04 ciphertext
+> after a rekey. Both peers must upgrade together.
 >
-> draft-03 closes the last two items flagged at the end of draft-02r1:
-> mandatory session binding on signed consent bodies (§12.3.1) and a
-> normative duplicate/conflict transition table for the consent state
-> machine (§12.6). See Appendix B for the full change list.
+> draft-04 retains the mandatory signed-consent `session_fingerprint`
+> schema and transition table introduced in draft-03, but binds the
+> fingerprint to the effective generation-specific AEAD traffic key.
+> Historical base-key reactivation therefore cannot recreate an earlier
+> AEAD key or consent fingerprint within one live Session generation
+> history. See Appendix B for the version history and claim boundaries.
 >
 > Pre-alpha — the format is subject to breaking change in subsequent
 > drafts. Reviewers: please open an issue for any remaining ambiguity;
@@ -74,21 +76,24 @@ protocol codifies the terms of that hospitality cryptographically.
 
 ### 1.4 Version
 
-This document specifies **draft-03** of the wire protocol — a breaking
-revision of draft-02r2 at the signed-consent-body layer. The envelope
-layout (§2) and nonce construction (§3) are unchanged. draft-03 adds
-a mandatory 32-byte `session_fingerprint` field to all three signed
-consent bodies (§12.3 / §12.3.1) and pins a normative transition
-table for the consent state machine (§12.6). The spec version is
-independent of the `xenia-wire` crate version; the mapping from crate
-version to wire draft is recorded in Appendix B.
+This document specifies **draft-04**, a breaking revision of draft-03
+at the rekey traffic-key schedule and consent-fingerprint derivation
+layers. The envelope layout (§2), 12-byte nonce construction (§3), and
+signed-consent body field layout are unchanged. Generation zero preserves
+the existing initial AEAD key bytes; every later distinct key installation
+uses the generation-specific effective AEAD key specified in §6.4. The
+consent fingerprint in §12.3.1 is now derived from that effective key.
+Therefore draft-03 and draft-04 peers are interoperable before the first
+rekey, but MUST NOT exchange post-rekey encrypted traffic across drafts.
+The spec version is independent of the `xenia-wire` crate version; the
+mapping from crate version to wire draft is recorded in Appendix B.
 
 ### 1.4.1 Draft compatibility
 
-| Range of sections | Wire-level compatibility (draft-03) |
+| Range of sections | Wire-level compatibility (draft-04) |
 |-------------------|-------------------------------------|
-| §1 – §11 (core wire) | Unchanged from draft-01 / draft-02 / draft-02r1 / draft-02r2. Any draft's receiver and sender interoperate for application `FRAME` / `INPUT` / `FRAME_LZ4` payloads. |
-| §12 (consent ceremony) | **draft-03 is NOT wire-compatible with earlier drafts at the signed-body layer.** draft-03 adds a mandatory 32-byte `session_fingerprint` field to `ConsentRequestCore`, `ConsentResponseCore`, and `ConsentRevocationCore` (§12.3 / §12.3.1). A draft-02r2 receiver cannot bincode-deserialize a draft-03 consent body (and vice-versa). The envelope sealing remains identical; only the inner signed structures changed. |
+| §1 – §11 (core envelope) | Envelope field layout and nonce bytes are unchanged. Generation-zero traffic is byte-compatible. After a distinct rekey, draft-04 derives a generation-specific effective AEAD key; a draft-03 peer uses the installed base key directly, so post-rekey ciphertext is incompatible and MUST NOT be mixed. |
+| §12 (consent ceremony) | Signed body fields and transition table are unchanged from draft-03. The `session_fingerprint` derivation changes to use the effective generation-specific AEAD key; post-rekey consent signatures are therefore not interchangeable across drafts. |
 | Payload types `0x20`/`0x21`/`0x22` | Same wire codes as draft-02. A draft-01 receiver that encounters these types still treats them as unknown-reserved per §4.3 (no change). |
 
 ### 1.4.2 When to bump the draft
@@ -97,10 +102,10 @@ Breaking changes to any of the following MUST bump the draft version:
 
 - Envelope layout or field order.
 - Nonce construction.
-- AEAD algorithm or associated-data handling.
+- AEAD algorithm, associated-data handling, or session-key derivation/rekey schedule.
 - Replay-window semantics.
 - Payload type registry reassignments (not additions).
-- Canonical encoding of signed consent bodies (§12.3).
+- Canonical encoding or derivation semantics of signed consent bodies (§12.3 / §12.3.1).
 
 Adding new payload types in the reserved ranges (§4.2) or new
 purely-additive consent fields with `Option<...>` defaults is not a
@@ -877,7 +882,7 @@ byte sequence using `core.requester_pubkey`, AND (d) re-derive
 verification failure; callers SHOULD react identically to all
 sub-cases (per §11, do not leak sub-case detail).
 
-#### 12.3.1 Session fingerprint (draft-03, mandatory)
+#### 12.3.1 Session fingerprint (introduced in draft-03; effective-key binding in draft-04)
 
 Every signed consent body carries a 32-byte `session_fingerprint`
 derived locally by each peer from the current effective AEAD traffic key. It
