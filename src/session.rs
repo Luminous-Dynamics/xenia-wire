@@ -8,8 +8,8 @@
 //!
 //! - the current 32-byte installed base key plus its cached, generation-specific
 //!   ChaCha20-Poly1305 traffic key,
-//! - an optional previous key with a grace period so in-flight envelopes
-//!   sealed under the old key still verify after rekey,
+//! - a bounded set of previous keys with independent grace periods so
+//!   in-flight envelopes sealed under each old generation still verify after rekey,
 //! - a per-session random 8-byte `source_id` and 1-byte `epoch` that
 //!   domain-separate this session's nonces from any other session sharing
 //!   (by accident or compromise) the same key material,
@@ -57,6 +57,14 @@ use crate::consent::ConsentEvent;
 /// [`Session::with_rekey_grace`].
 pub const DEFAULT_REKEY_GRACE: Duration = Duration::from_secs(5);
 
+/// Maximum number of superseded traffic-key generations retained during grace.
+///
+/// At the default 5-second grace and reference rekey cadence (about one rekey
+/// per four frames), this is deliberately well above the expected 30–50
+/// simultaneously pending generations. Exhaustion rejects a new rekey rather
+/// than silently evicting a still-valid in-flight key.
+pub const MAX_PREVIOUS_KEY_EPOCHS: usize = 1_024;
+
 /// Key material for one authenticated rekey generation.
 ///
 /// The base key is retained to recognize duplicate active-key installation.
@@ -89,7 +97,7 @@ pub struct Session {
     /// Current base key and its cached, generation-specific AEAD key.
     session_key: Option<SessionKey>,
     /// Superseded session keys still within their own rekey-grace
-    /// window, oldest first.
+    /// window, oldest first, bounded by MAX_PREVIOUS_KEY_EPOCHS.
     ///
     /// A single `Option<PrevKey>` slot (the original design) is unsound
     /// under rapid rekeying: every `install_key` call unconditionally
@@ -229,6 +237,17 @@ impl Session {
         if self.session_key.is_some() && self.current_key_epoch.checked_add(1).is_none() {
             return Err(WireError::KeyEpochExhausted);
         }
+        if self.session_key.is_some() {
+            let now = Instant::now();
+            let live_previous_keys = self
+                .prev_keys
+                .iter()
+                .filter(|previous| now <= previous.expires_at)
+                .count();
+            if live_previous_keys >= MAX_PREVIOUS_KEY_EPOCHS {
+                return Err(WireError::PreviousKeyCapacityExceeded);
+            }
+        }
         Ok(())
     }
 
@@ -256,6 +275,10 @@ impl Session {
             return Ok(());
         }
         self.preflight_install_key(&key)?;
+        // Reap expired generations only after all fallible preflight checks
+        // have succeeded. A rejected install therefore leaves session state
+        // untouched, while a successful install cannot grow stale history.
+        self.tick();
 
         let next_epoch = if self.session_key.is_some() {
             self.current_key_epoch
@@ -1484,6 +1507,38 @@ mod tests {
         let b = sender.seal(b"input-0", 0x11).unwrap();
         assert!(receiver.open(&a).is_ok());
         assert!(receiver.open(&b).is_ok());
+    }
+
+    #[test]
+    fn previous_key_capacity_rejects_rekey_without_evicting_live_grace_keys() {
+        let mut session =
+            Session::with_source_id([0x91; 8], 0x21).with_rekey_grace(Duration::from_secs(60));
+        let mut initial_key = [0u8; 32];
+        initial_key[..8].copy_from_slice(&0u64.to_le_bytes());
+        session.install_key(initial_key).expect("initial key");
+
+        for generation in 1..=MAX_PREVIOUS_KEY_EPOCHS as u64 {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&generation.to_le_bytes());
+            session.install_key(key).expect("within previous-key capacity");
+        }
+
+        assert_eq!(session.prev_keys.len(), MAX_PREVIOUS_KEY_EPOCHS);
+        session.nonce_counter = 23;
+        let mut next_key = [0u8; 32];
+        next_key[..8].copy_from_slice(&((MAX_PREVIOUS_KEY_EPOCHS as u64) + 1).to_le_bytes());
+
+        assert!(matches!(
+            session.preflight_install_key(&next_key),
+            Err(WireError::PreviousKeyCapacityExceeded)
+        ));
+        assert!(matches!(
+            session.install_key(next_key),
+            Err(WireError::PreviousKeyCapacityExceeded)
+        ));
+        assert_eq!(session.prev_keys.len(), MAX_PREVIOUS_KEY_EPOCHS);
+        assert_eq!(session.nonce_counter(), 23);
+        assert_eq!(session.current_key_epoch, MAX_PREVIOUS_KEY_EPOCHS as u32);
     }
 
     #[cfg(feature = "consent")]
