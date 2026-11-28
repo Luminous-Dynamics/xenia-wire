@@ -46,8 +46,8 @@
 //! let key = [0xAB; 32];
 //! let mut sender = Session::new();
 //! let mut receiver = Session::new();
-//! sender.install_key(key);
-//! receiver.install_key(key);
+//! sender.install_key(key).expect("initial sender key");
+//! receiver.install_key(key).expect("initial receiver key");
 //!
 //! let frame = Frame {
 //!     frame_id: 1,
