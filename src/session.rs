@@ -212,6 +212,26 @@ impl Session {
         self
     }
 
+    /// Preflight a key installation without changing any session state.
+    ///
+    /// Multi-lane callers should run this for every lane before installing any
+    /// key, so generation exhaustion cannot leave a partially rekeyed session.
+    /// Call `install_key` immediately after preflight while retaining exclusive
+    /// access to all affected sessions.
+    pub fn preflight_install_key(&self, key: &[u8; 32]) -> Result<(), WireError> {
+        if self
+            .session_key
+            .as_ref()
+            .is_some_and(|current| ct_eq_32(&current.base_key, key))
+        {
+            return Ok(());
+        }
+        if self.session_key.is_some() && self.current_key_epoch.checked_add(1).is_none() {
+            return Err(WireError::KeyEpochExhausted);
+        }
+        Ok(())
+    }
+
     /// Install a 32-byte session base key.
     ///
     /// The first call uses key generation 0. Each distinct subsequent key
@@ -229,11 +249,7 @@ impl Session {
     pub fn install_key(&mut self, key: [u8; 32]) -> Result<(), WireError> {
         // Reinstalling the active key is not a rekey and must not reset either
         // the nonce counter or the replay window.
-        if let Some(current_key) = self.session_key.as_ref()
-            && ct_eq_32(&current_key.base_key, &key)
-        {
-            return Ok(());
-        }
+        self.preflight_install_key(&key)?;
 
         let next_epoch = if self.session_key.is_some() {
             self.current_key_epoch
@@ -1134,6 +1150,25 @@ mod tests {
         let third_generation = derive_epoch_aead_key(&base_key, 2);
         assert_eq!(*first_generation, base_key);
         assert_ne!(*first_generation, *third_generation);
+    }
+
+    #[test]
+    fn preflight_rejects_generation_exhaustion_without_mutating_session() {
+        let mut session = Session::new();
+        session.install_key([0x11; 32]).expect("initial key install");
+        session.current_key_epoch = u32::MAX;
+        session.nonce_counter = 9;
+
+        assert_eq!(
+            session.preflight_install_key(&[0x22; 32]),
+            Err(WireError::KeyEpochExhausted)
+        );
+        assert_eq!(session.current_key_epoch, u32::MAX);
+        assert_eq!(session.nonce_counter(), 9);
+        assert!(session
+            .session_key
+            .as_ref()
+            .is_some_and(|active| *active.base_key == [0x11; 32]));
     }
 
     #[test]
