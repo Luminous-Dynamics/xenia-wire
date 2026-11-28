@@ -6,9 +6,10 @@
 //! A [`Session`] holds the minimum state required to seal and open AEAD
 //! envelopes for a single logical stream:
 //!
-//! - the current 32-byte ChaCha20-Poly1305 key,
-//! - an optional previous key with a grace period so in-flight envelopes
-//!   sealed under the old key still verify after rekey,
+//! - the current 32-byte installed base key plus its cached, generation-specific
+//!   ChaCha20-Poly1305 traffic key,
+//! - a bounded set of previous keys with independent grace periods so
+//!   in-flight envelopes sealed under each old generation still verify after rekey,
 //! - a per-session random 8-byte `source_id` and 1-byte `epoch` that
 //!   domain-separate this session's nonces from any other session sharing
 //!   (by accident or compromise) the same key material,
@@ -24,8 +25,9 @@
 //!   caller ships them over TCP / WebSocket / QUIC / UDP / IPFS / bytes
 //!   on a napkin.
 //! - **Session lifecycle**: connecting, authenticating, closing — all
-//!   application concerns. `Session` has no state machine; `install_key`
-//!   is idempotent and `seal` / `open` simply fail when no key is present.
+//!   application concerns. The installed key is a base key; the effective AEAD
+//!   key is generation-scoped. A repeated active base key is a no-op, while
+//!   reactivating an older base key creates a fresh internal generation.
 
 use std::time::Duration;
 
@@ -55,12 +57,29 @@ use crate::consent::ConsentEvent;
 /// [`Session::with_rekey_grace`].
 pub const DEFAULT_REKEY_GRACE: Duration = Duration::from_secs(5);
 
+/// Maximum number of superseded traffic-key generations retained during grace.
+///
+/// At the default 5-second grace and reference rekey cadence (about one rekey
+/// per four frames), this is well above the expected 30–50 simultaneously
+/// pending generations and covers roughly 150 generations at 120 frames/second. Exhaustion rejects a new rekey rather
+/// than silently evicting a still-valid in-flight key.
+pub const MAX_PREVIOUS_KEY_EPOCHS: usize = 256;
+
+/// Key material for one authenticated rekey generation.
+///
+/// The base key is retained to recognize duplicate active-key installation.
+/// The cached AEAD key is derived once and is used by seal/open and consent
+/// session-fingerprint derivation for the lifetime of this generation.
+struct SessionKey {
+    base_key: Zeroizing<[u8; 32]>,
+    aead_key: Zeroizing<[u8; 32]>,
+}
+
 /// A superseded session key still within its rekey-grace window.
 ///
-/// Tracked as a list rather than a single slot (see `prev_keys`'s
-/// doc comment for why a single slot is unsound under rapid rekeying).
+/// `epoch` is also the generation used to derive the effective AEAD key.
 struct PrevKey {
-    key: Zeroizing<[u8; 32]>,
+    key: SessionKey,
     /// The `current_key_epoch` this key held while it was current, so
     /// [`ReplayWindow::drop_epoch`] can reclaim exactly its window
     /// state once `expires_at` passes.
@@ -75,10 +94,10 @@ struct PrevKey {
 /// `source_id` + `epoch`, then [`Session::install_key`] before the first
 /// seal or open.
 pub struct Session {
-    /// Current session key (wrapped in `Zeroizing` so drop wipes it).
-    session_key: Option<Zeroizing<[u8; 32]>>,
+    /// Current base key and its cached, generation-specific AEAD key.
+    session_key: Option<SessionKey>,
     /// Superseded session keys still within their own rekey-grace
-    /// window, oldest first.
+    /// window, oldest first, bounded by MAX_PREVIOUS_KEY_EPOCHS.
     ///
     /// A single `Option<PrevKey>` slot (the original design) is unsound
     /// under rapid rekeying: every `install_key` call unconditionally
@@ -114,17 +133,13 @@ pub struct Session {
     replay_window: ReplayWindow,
     /// How long the previous key remains valid after rekey.
     rekey_grace: Duration,
-    /// Epoch of the current session key (SPEC draft-02r1 §5.3).
-    /// Increments (wrapping) on each `install_key`. Purely internal;
-    /// not transmitted on the wire. Used to key per-epoch replay-window
-    /// state so a counter reset at rekey doesn't clash with lingering
-    /// high-water marks from the previous key. `u32` rather than the
-    /// original `u8` as defense in depth against wraparound-induced
-    /// replay-window collisions (see `prev_keys`'s doc comment
-    /// for the incident this fixes) — at any realistic rekey cadence
-    /// this effectively never wraps.
+    /// Monotonic key generation for this Session lifetime (SPEC §6.4).
+    ///
+    /// It scopes both the replay window and the derived AEAD traffic key.
+    /// It is not transmitted in the nonce. Rekey fails closed rather than
+    /// wrapping this generation and risking traffic-key reuse.
     current_key_epoch: u32,
-    /// Consent ceremony state (draft-03 §12). Only enforced when the
+    /// Consent ceremony state (draft-04 §12). Only enforced when the
     /// `consent` feature is compiled in.
     #[cfg(feature = "consent")]
     consent_state: crate::consent::ConsentState,
@@ -139,9 +154,29 @@ pub struct Session {
     /// The last observed `approved` decision for `active_request_id`,
     /// if any. `Some(true)` in `Approved`; `Some(false)` in `Denied`;
     /// `None` otherwise. Enables detection of contradictory responses
-    /// (SPEC draft-03 §12.6 / `ConsentViolation::ContradictoryResponse`).
+    /// (SPEC draft-04 §12.6 / `ConsentViolation::ContradictoryResponse`).
     #[cfg(feature = "consent")]
     last_response_approved: Option<bool>,
+}
+
+/// Derive a generation-specific AEAD traffic key from the installed base key.
+///
+/// The internal key epoch is intentionally part of the key schedule rather
+/// than the wire nonce. Reinstalling an old base key in a later epoch therefore
+/// cannot recreate the same effective `(AEAD key, nonce)` pair. The context
+/// label is protocol-specific and versioned so this derivation cannot be
+/// confused with handshake, consent, or application key derivations.
+fn derive_epoch_aead_key(base_key: &[u8; 32], epoch: u32) -> Zeroizing<[u8; 32]> {
+    // Generation zero is the handshake-established initial AEAD key. Keeping
+    // it byte-identical preserves the initial-key conformance vectors; every
+    // subsequent generation is a domain-separated derived traffic key.
+    if epoch == 0 {
+        return Zeroizing::new(*base_key);
+    }
+    let mut hasher = blake3::Hasher::new_derive_key("xenia-wire/session-aead-key-epoch/v1");
+    hasher.update(base_key);
+    hasher.update(&epoch.to_be_bytes());
+    Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
 impl Session {
@@ -185,28 +220,77 @@ impl Session {
         self
     }
 
-    /// Install a 32-byte session key.
+    /// Preflight a key installation without changing any session state.
     ///
-    /// First call installs the initial key. Subsequent calls perform a
-    /// rekey: the previous key is moved to `prev_session_key` with a
-    /// grace-period expiry of the configured `rekey_grace`; the new key becomes
-    /// current; the nonce counter resets to zero.
-    ///
-    /// The replay window is NOT cleared on rekey, but it IS scoped by
-    /// key epoch (SPEC §5.3 / draft-02r1) — the incoming new-key
-    /// stream starts a fresh per-epoch window rather than fighting
-    /// the old key's high-water mark. When the previous key expires
-    /// in [`Self::tick`], its per-epoch replay state is dropped.
-    pub fn install_key(&mut self, key: [u8; 32]) {
-        // Reinstalling the current key is not a rekey. Resetting the sender
-        // nonce counter under the same AEAD key can repeat a (key, nonce)
-        // pair, and advancing the internal epoch would also create a fresh
-        // replay window for ciphertext that is still valid under that key.
-        if let Some(current_key) = self.session_key.as_ref()
-            && ct_eq_32(current_key, &key)
+    /// Multi-lane callers should run this for every lane before installing any
+    /// key, so generation exhaustion or previous-key-history capacity cannot
+    /// leave a partially rekeyed session. Call `install_key` immediately
+    /// after preflight while retaining exclusive access to all affected sessions.
+    pub fn preflight_install_key(&self, key: &[u8; 32]) -> Result<(), WireError> {
+        if self
+            .session_key
+            .as_ref()
+            .is_some_and(|current| ct_eq_32(&current.base_key, key))
         {
-            return;
+            return Ok(());
         }
+        if self.session_key.is_some() && self.current_key_epoch.checked_add(1).is_none() {
+            return Err(WireError::KeyEpochExhausted);
+        }
+        if self.session_key.is_some() {
+            let now = Instant::now();
+            let live_previous_keys = self
+                .prev_keys
+                .iter()
+                .filter(|previous| now <= previous.expires_at)
+                .count();
+            if live_previous_keys >= MAX_PREVIOUS_KEY_EPOCHS {
+                return Err(WireError::PreviousKeyCapacityExceeded);
+            }
+        }
+        Ok(())
+    }
+
+    /// Install a 32-byte session base key.
+    ///
+    /// The first call uses key generation 0. Each distinct subsequent key
+    /// installation advances the generation and derives a fresh effective
+    /// AEAD traffic key from `(base key, generation)`. Reinstalling the
+    /// currently active base key is a no-op; reinstalling a historical base
+    /// key is a new generation and therefore cannot recreate its old AEAD key.
+    ///
+    /// Superseded base keys remain available for the configured grace period.
+    /// Their own generation is retained so in-flight old-key envelopes can
+    /// still open using the exact old derived traffic key.
+    ///
+    /// Returns `KeyEpochExhausted` or `PreviousKeyCapacityExceeded` without
+    /// mutating session state. A new rekey never wraps its generation or
+    /// evicts a still-valid previous key to make room.
+    pub fn install_key(&mut self, key: [u8; 32]) -> Result<(), WireError> {
+        // Preserve #121's active-key no-op before the general generation preflight.
+        if self
+            .session_key
+            .as_ref()
+            .is_some_and(|current| ct_eq_32(&current.base_key, &key))
+        {
+            return Ok(());
+        }
+        self.preflight_install_key(&key)?;
+        // Reap expired generations only after all fallible preflight checks
+        // have succeeded. A rejected install therefore leaves session state
+        // untouched, while a successful install cannot grow stale history.
+        self.tick();
+
+        let next_epoch = if self.session_key.is_some() {
+            self.current_key_epoch
+                .checked_add(1)
+                .ok_or(WireError::KeyEpochExhausted)?
+        } else {
+            self.current_key_epoch
+        };
+        // Derive once at installation, not on every frame/packet. Both key
+        // components are zeroized together when this generation expires.
+        let aead_key = derive_epoch_aead_key(&key, next_epoch);
 
         if let Some(old_key) = self.session_key.take() {
             self.prev_keys.push(PrevKey {
@@ -214,11 +298,15 @@ impl Session {
                 epoch: self.current_key_epoch,
                 expires_at: Instant::now() + self.rekey_grace,
             });
-            self.current_key_epoch = self.current_key_epoch.wrapping_add(1);
+            self.current_key_epoch = next_epoch;
         }
-        self.session_key = Some(Zeroizing::new(key));
+        self.session_key = Some(SessionKey {
+            base_key: Zeroizing::new(key),
+            aead_key,
+        });
         self.key_established_at = Some(Instant::now());
         self.nonce_counter = 0;
+        Ok(())
     }
 
     /// Return `true` if the session has a current key.
@@ -284,7 +372,7 @@ impl Session {
         self.key_established_at
     }
 
-    /// Current consent ceremony state (SPEC draft-03 §12).
+    /// Current consent ceremony state (SPEC draft-04 §12).
     ///
     /// Only available when the `consent` feature is enabled.
     #[cfg(feature = "consent")]
@@ -293,20 +381,20 @@ impl Session {
     }
 
     /// Derive the 32-byte session fingerprint for a given `request_id`
-    /// (SPEC draft-03 §12.3.1).
+    /// (SPEC draft-04 §12.3.1).
     ///
-    /// The fingerprint is HKDF-SHA-256 over the current session key:
+    /// The fingerprint is HKDF-SHA-256 over the current effective AEAD traffic key:
     ///
     /// ```text
     /// salt   = b"xenia-session-fingerprint-v1"
-    /// ikm    = current session_key   (32 bytes)
+    /// ikm    = current effective AEAD traffic key (32 bytes)
     /// info   = source_id || epoch || request_id.to_be_bytes()
     ///          (8 + 1 + 8 = 17 bytes)
     /// output = 32 bytes
     /// ```
     ///
     /// Both peers derive the same fingerprint from their own copy of
-    /// the session key. Each peer embeds the derived fingerprint in
+    /// the effective AEAD traffic key. Each peer embeds the derived fingerprint in
     /// every signed consent message body; receivers re-derive locally
     /// and compare. A signed consent message whose fingerprint does
     /// not match the receiver's derivation has been replayed from a
@@ -315,7 +403,7 @@ impl Session {
     /// Returns [`WireError::NoSessionKey`] if no key is installed.
     /// Callers SHOULD derive the fingerprint immediately before
     /// signing / verifying and not cache it across rekeys — the
-    /// fingerprint changes with the session key.
+    /// fingerprint changes with the effective traffic-key generation.
     ///
     /// On the verify side, prefer the convenience helpers
     /// [`Self::verify_consent_request`] / `_response` / `_revocation`
@@ -327,11 +415,11 @@ impl Session {
     #[cfg(feature = "consent")]
     pub fn session_fingerprint(&self, request_id: u64) -> Result<[u8; 32], WireError> {
         let key = self.session_key.as_ref().ok_or(WireError::NoSessionKey)?;
-        Ok(self.session_fingerprint_from_key(request_id, key))
+        Ok(self.session_fingerprint_from_key(request_id, &key.aead_key))
     }
 
     /// Internal fingerprint derivation against an arbitrary 32-byte
-    /// AEAD key. Private because the public surface only exposes
+    /// effective AEAD traffic key. Private because the public surface only exposes
     /// "derive against the current key"; verify-path probing of the
     /// previous key uses this helper internally.
     ///
@@ -353,12 +441,12 @@ impl Session {
         out
     }
 
-    /// Probe the current and (if present) previous session keys for
-    /// a fingerprint match against `claimed` (SPEC draft-03 §12.3.1
-    /// rekey interaction).
+    /// Probe the current and all retained previous-generation effective
+    /// traffic keys for a fingerprint match against `claimed` (SPEC
+    /// draft-04 §12.3.1 rekey interaction).
     ///
-    /// When the previous session key is present (i.e. we are within
-    /// the rekey grace window), this function derives fingerprints
+    /// When previous-generation keys are present (i.e. we are within
+    /// one or more rekey grace windows), this function derives fingerprints
     /// from BOTH keys unconditionally and combines the constant-
     /// time compares with a non-short-circuiting bitwise OR (`|`
     /// on `bool`, not `||`). This removes the timing distinguisher
@@ -368,10 +456,9 @@ impl Session {
     /// counterparty signed the consent under, which is sensitive
     /// metadata about session state near rekey.
     ///
-    /// The extra HKDF-SHA-256 call is cheap (~microseconds on
-    /// commodity hardware) and only incurred while `prev_session_key`
-    /// is Some — i.e. during the grace window. Outside the grace
-    /// window there is only one key and only one derivation.
+    /// The extra HKDF-SHA-256 calls are cheap and only incurred while
+    /// one or more previous generations remain within their grace windows.
+    /// Outside grace there is only one effective key and one derivation.
     ///
     /// Returns `true` iff either derivation matches. Returns `false`
     /// if no key is installed.
@@ -379,7 +466,7 @@ impl Session {
     fn verify_fingerprint_either_epoch(&self, request_id: u64, claimed: &[u8; 32]) -> bool {
         let mut any_match = match self.session_key.as_ref() {
             Some(key) => {
-                let fp = self.session_fingerprint_from_key(request_id, key);
+                let fp = self.session_fingerprint_from_key(request_id, &key.aead_key);
                 ct_eq_32(&fp, claimed)
             }
             None => false,
@@ -392,16 +479,22 @@ impl Session {
         // original single-`prev_session_key` version of this function
         // for the full rationale, preserved here across however many
         // previous keys are currently pending).
+        let now = Instant::now();
         for pk in &self.prev_keys {
-            let fp = self.session_fingerprint_from_key(request_id, &pk.key);
-            any_match |= ct_eq_32(&fp, claimed);
+            let fp = self.session_fingerprint_from_key(request_id, &pk.key.aead_key);
+            // Keep the compare work for every retained key, but mask expired
+            // generations out of the result. Public verify helpers take
+            // &self, so they cannot reap the Vec; grace validity must not
+            // depend on an unrelated caller having invoked tick().
+            let within_grace = now <= pk.expires_at;
+            any_match |= ct_eq_32(&fp, claimed) & within_grace;
         }
         any_match
     }
 
     /// Sign a [`crate::consent::ConsentRequestCore`] after injecting the session
     /// fingerprint derived from this session's state and the core's
-    /// `request_id` (SPEC draft-03 §12.3 / §12.3.1).
+    /// `request_id` (SPEC draft-04 §12.3 / §12.3.1).
     ///
     /// The caller constructs a `ConsentRequestCore` with any
     /// `session_fingerprint` value (the helper overwrites it). On the
@@ -444,7 +537,7 @@ impl Session {
     }
 
     /// Verify a [`crate::consent::ConsentRequest`] against this session's fingerprint
-    /// AND the requester's public key (SPEC draft-03 §12.3.1).
+    /// AND the requester's public key (SPEC draft-04 §12.3.1).
     ///
     /// Returns `true` iff:
     ///
@@ -516,7 +609,7 @@ impl Session {
     /// [`Self::verify_consent_request`] (and siblings) for the
     /// standard verification path.
     ///
-    /// # Transition table (SPEC draft-03 §12.6)
+    /// # Transition table (SPEC draft-04 §12.6)
     ///
     /// `LegacyBypass` is **sticky** — every event is a no-op, state
     /// stays `LegacyBypass`. The caller opts into ceremony mode at
@@ -565,6 +658,8 @@ impl Session {
         event: ConsentEvent,
     ) -> Result<crate::consent::ConsentState, crate::consent::ConsentViolation> {
         use crate::consent::{ConsentState, ConsentViolation};
+
+        self.tick();
 
         // LegacyBypass is sticky — all events are no-ops.
         if self.consent_state == ConsentState::LegacyBypass {
@@ -759,6 +854,11 @@ impl Session {
     pub fn seal(&mut self, plaintext: &[u8], payload_type: u8) -> Result<Vec<u8>, WireError> {
         use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::Aead};
 
+        // Previous-key grace is enforced at the primitive boundary rather
+        // than relying on every caller to remember an explicit housekeeping
+        // tick. This also bounds retained historical-key state on idle sends.
+        self.tick();
+
         // Consent gate — only when the consent feature is compiled in.
         // Applies only to the reference application payload types (FRAME,
         // INPUT, FRAME_LZ4); consent-ceremony payloads (0x20..=0x22) and
@@ -773,8 +873,9 @@ impl Session {
             self.can_seal_frame()?;
         }
 
-        let key = self.session_key.as_ref().ok_or(WireError::NoSessionKey)?;
-        let key_bytes: [u8; 32] = **key;
+        if self.session_key.is_none() {
+            return Err(WireError::NoSessionKey);
+        }
 
         // The nonce embeds only the low 32 bits of the counter. Once the
         // counter reaches 2^32, the next seal would wrap to sequence 0
@@ -794,7 +895,8 @@ impl Session {
         nonce_bytes[7] = self.epoch;
         nonce_bytes[8..12].copy_from_slice(&seq.to_le_bytes());
 
-        let cipher = ChaCha20Poly1305::new((&key_bytes).into());
+        let key = self.session_key.as_ref().ok_or(WireError::NoSessionKey)?;
+        let cipher = ChaCha20Poly1305::new((&*key.aead_key).into());
         let nonce = Nonce::from(nonce_bytes);
         let ciphertext = cipher
             .encrypt(&nonce, plaintext)
@@ -830,6 +932,10 @@ impl Session {
     pub fn open(&mut self, envelope: &[u8]) -> Result<Vec<u8>, WireError> {
         use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::Aead};
 
+        // Never attempt authentication using a superseded key after its
+        // configured grace has elapsed, even for direct Wire API callers.
+        self.tick();
+
         if envelope.len() < 12 + 16 {
             return Err(WireError::OpenFailed);
         }
@@ -846,16 +952,14 @@ impl Session {
         }
         let mut plaintext_and_epoch = None;
         if let Some(key) = self.session_key.as_ref() {
-            let key_bytes: [u8; 32] = **key;
-            let cipher = ChaCha20Poly1305::new((&key_bytes).into());
+            let cipher = ChaCha20Poly1305::new((&*key.aead_key).into());
             if let Ok(pt) = cipher.decrypt(nonce, ciphertext) {
                 plaintext_and_epoch = Some((pt, self.current_key_epoch));
             }
         }
         if plaintext_and_epoch.is_none() {
             for pk in self.prev_keys.iter().rev() {
-                let key_bytes: [u8; 32] = *pk.key;
-                let cipher = ChaCha20Poly1305::new((&key_bytes).into());
+                let cipher = ChaCha20Poly1305::new((&*pk.key.aead_key).into());
                 if let Ok(pt) = cipher.decrypt(nonce, ciphertext) {
                     plaintext_and_epoch = Some((pt, pk.epoch));
                     break;
@@ -1090,9 +1194,107 @@ mod tests {
     }
 
     #[test]
+    fn epoch_derived_traffic_key_changes_when_a_historical_base_key_returns() {
+        let base_key = [0x44; 32];
+        let first_generation = derive_epoch_aead_key(&base_key, 0);
+        let third_generation = derive_epoch_aead_key(&base_key, 2);
+        assert_eq!(*first_generation, base_key);
+        assert_ne!(*first_generation, *third_generation);
+    }
+
+    #[test]
+    fn preflight_rejects_generation_exhaustion_without_mutating_session() {
+        let mut session = Session::new();
+        session
+            .install_key([0x11; 32])
+            .expect("initial key install");
+        session.current_key_epoch = u32::MAX;
+        session.nonce_counter = 9;
+
+        assert!(matches!(
+            session.preflight_install_key(&[0x22; 32]),
+            Err(WireError::KeyEpochExhausted)
+        ));
+        assert_eq!(session.current_key_epoch, u32::MAX);
+        assert_eq!(session.nonce_counter(), 9);
+        assert!(
+            session
+                .session_key
+                .as_ref()
+                .is_some_and(|active| *active.base_key == [0x11; 32])
+        );
+    }
+
+    #[test]
+    fn duplicate_active_key_remains_noop_at_generation_exhaustion() {
+        let mut session = Session::new();
+        let active_key = [0x11; 32];
+        session
+            .install_key(active_key)
+            .expect("initial key install");
+        session.current_key_epoch = u32::MAX;
+        session.nonce_counter = 9;
+
+        assert!(session.preflight_install_key(&active_key).is_ok());
+        session
+            .install_key(active_key)
+            .expect("duplicate active key must remain a no-op");
+        assert_eq!(session.current_key_epoch, u32::MAX);
+        assert_eq!(session.nonce_counter(), 9);
+        assert!(session.prev_keys.is_empty());
+    }
+
+    #[test]
+    fn rekey_generation_exhaustion_fails_without_mutating_the_active_key() {
+        let mut session = Session::new();
+        session.install_key([0x11; 32]).expect("initial key install");
+        session.current_key_epoch = u32::MAX;
+        session.nonce_counter = 7;
+
+        assert!(matches!(
+            session.install_key([0x22; 32]),
+            Err(WireError::KeyEpochExhausted)
+        ));
+        assert!(session.has_key());
+        assert_eq!(session.current_key_epoch, u32::MAX);
+        assert_eq!(session.nonce_counter(), 7);
+        assert!(
+            session
+                .session_key
+                .as_ref()
+                .is_some_and(|active| *active.base_key == [0x11; 32]),
+            "generation exhaustion must leave the active base key unchanged"
+        );
+    }
+
+    #[test]
+    fn duplicate_active_key_after_rekey_preserves_generation_and_nonce() {
+        let mut sender = Session::new();
+        let first_key = [0x11; 32];
+        let active_key = [0x22; 32];
+        sender.install_key(first_key).expect("initial key");
+        sender.install_key(active_key).expect("first rekey");
+
+        let first = sender.seal(b"first", 0x10).expect("seal at generation 1");
+        assert_eq!(u32::from_le_bytes(first[8..12].try_into().unwrap()), 0);
+        assert_eq!(sender.nonce_counter(), 1);
+        assert_eq!(sender.current_key_epoch, 1);
+
+        sender
+            .install_key(active_key)
+            .expect("duplicate active key install");
+        assert_eq!(sender.nonce_counter(), 1);
+        assert_eq!(sender.current_key_epoch, 1);
+        assert_eq!(sender.prev_keys.len(), 1);
+
+        let second = sender.seal(b"second", 0x10).expect("second seal");
+        assert_eq!(u32::from_le_bytes(second[8..12].try_into().unwrap()), 1);
+    }
+
+    #[test]
     fn install_key_sets_has_key() {
         let mut s = Session::new();
-        s.install_key([0x11; 32]);
+        s.install_key([0x11; 32]).expect("test key installation");
         assert!(s.has_key());
         assert_eq!(s.nonce_counter(), 0);
     }
@@ -1102,9 +1304,8 @@ mod tests {
         let key = [0x44; 32];
         let mut sender = Session::with_source_id([7; 8], 0xA1);
         let mut receiver = Session::with_source_id([7; 8], 0xA1);
-        sender.install_key(key);
-        receiver.install_key(key);
-
+        sender.install_key(key).expect("test key installation");
+        receiver.install_key(key).expect("test key installation");
         let first = sender.seal(b"first", 0x10).unwrap();
         assert_eq!(u32::from_le_bytes(first[8..12].try_into().unwrap()), 0);
         assert_eq!(receiver.open(&first).unwrap(), b"first");
@@ -1116,9 +1317,8 @@ mod tests {
         // A duplicate install must be a true no-op on both sealing and
         // receiving peers. In particular, it must not create a new replay
         // epoch for ciphertext authenticated by the same key.
-        sender.install_key(key);
-        receiver.install_key(key);
-
+        sender.install_key(key).expect("test key installation");
+        receiver.install_key(key).expect("test key installation");
         assert_eq!(sender.nonce_counter(), 1);
         assert_eq!(sender.current_key_epoch, 0);
         assert!(sender.prev_keys.is_empty());
@@ -1151,7 +1351,7 @@ mod tests {
     #[test]
     fn open_short_envelope_fails() {
         let mut s = Session::new();
-        s.install_key([0u8; 32]);
+        s.install_key([0u8; 32]).expect("test key installation");
         assert!(matches!(s.open(&[0u8; 10]), Err(WireError::OpenFailed)));
     }
 
@@ -1159,8 +1359,12 @@ mod tests {
     fn seal_open_roundtrip() {
         let mut sender = Session::with_source_id([1; 8], 0xAA);
         let mut receiver = Session::with_source_id([1; 8], 0xAA);
-        sender.install_key([0x33; 32]);
-        receiver.install_key([0x33; 32]);
+        sender
+            .install_key([0x33; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x33; 32])
+            .expect("test key installation");
 
         let sealed = sender.seal(b"hello xenia", 0x10).unwrap();
         let opened = receiver.open(&sealed).unwrap();
@@ -1192,7 +1396,7 @@ mod tests {
         // the AEAD nonce would wrap to 0 on the next seal — catastrophic
         // nonce reuse under the same key. `seal` must refuse instead.
         let mut s = Session::with_source_id([0; 8], 0);
-        s.install_key([0x77; 32]);
+        s.install_key([0x77; 32]).expect("test key installation");
         // Seed the counter at the boundary. The 2^32-th seal completed
         // with seq = 2^32 - 1; the next seal would wrap.
         s.nonce_counter = 1u64 << 32;
@@ -1207,7 +1411,7 @@ mod tests {
         // The 2^32 - 1 value (u32::MAX) is a legitimate sequence — it's
         // the final seal before the boundary kicks in. Verify it succeeds.
         let mut s = Session::with_source_id([0; 8], 0);
-        s.install_key([0x77; 32]);
+        s.install_key([0x77; 32]).expect("test key installation");
         s.nonce_counter = (1u64 << 32) - 1; // = u32::MAX as u64
         let sealed = s.seal(b"last-valid", 0x10).expect("seal at boundary - 1");
         assert_eq!(sealed.len(), 12 + 10 + 16); // nonce + plaintext + tag
@@ -1223,11 +1427,11 @@ mod tests {
         // The caller's only escape from `SequenceExhausted` is to rekey.
         // Verify that install_key resets the counter so seals resume.
         let mut s = Session::with_source_id([0; 8], 0);
-        s.install_key([0x77; 32]);
+        s.install_key([0x77; 32]).expect("test key installation");
         s.nonce_counter = 1u64 << 32;
         assert!(s.seal(b"blocked", 0x10).is_err());
         // Rekey.
-        s.install_key([0x88; 32]);
+        s.install_key([0x88; 32]).expect("test key installation");
         // Counter reset to 0, sealing works again.
         assert!(s.seal(b"unblocked", 0x10).is_ok());
     }
@@ -1236,15 +1440,21 @@ mod tests {
     fn rekey_preserves_old_envelopes_during_grace() {
         let mut sender = Session::with_source_id([2; 8], 0xBB);
         let mut receiver = Session::with_source_id([2; 8], 0xBB);
-        sender.install_key([0x44; 32]);
-        receiver.install_key([0x44; 32]);
+        sender
+            .install_key([0x44; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x44; 32])
+            .expect("test key installation");
 
         // Seal under old key.
         let sealed_old = sender.seal(b"first", 0x10).unwrap();
 
         // Rekey on receiver only (simulating a rotation where sealed_old is
         // already in flight when the new key lands).
-        receiver.install_key([0x55; 32]);
+        receiver
+            .install_key([0x55; 32])
+            .expect("test key installation");
 
         // Old envelope still opens during the grace period.
         let opened = receiver.open(&sealed_old).unwrap();
@@ -1255,8 +1465,12 @@ mod tests {
     fn replay_rejected() {
         let mut sender = Session::with_source_id([3; 8], 0xCC);
         let mut receiver = Session::with_source_id([3; 8], 0xCC);
-        sender.install_key([0x66; 32]);
-        receiver.install_key([0x66; 32]);
+        sender
+            .install_key([0x66; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x66; 32])
+            .expect("test key installation");
 
         let sealed = sender.seal(b"once", 0x10).unwrap();
         assert!(receiver.open(&sealed).is_ok());
@@ -1267,8 +1481,12 @@ mod tests {
     fn wrong_key_fails() {
         let mut sender = Session::with_source_id([4; 8], 0xDD);
         let mut receiver = Session::with_source_id([4; 8], 0xDD);
-        sender.install_key([0x77; 32]);
-        receiver.install_key([0x88; 32]);
+        sender
+            .install_key([0x77; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x88; 32])
+            .expect("test key installation");
 
         let sealed = sender.seal(b"secret", 0x10).unwrap();
         assert!(matches!(receiver.open(&sealed), Err(WireError::OpenFailed)));
@@ -1278,8 +1496,12 @@ mod tests {
     fn independent_payload_types_do_not_collide() {
         let mut sender = Session::with_source_id([5; 8], 0xEE);
         let mut receiver = Session::with_source_id([5; 8], 0xEE);
-        sender.install_key([0x99; 32]);
-        receiver.install_key([0x99; 32]);
+        sender
+            .install_key([0x99; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x99; 32])
+            .expect("test key installation");
 
         // Same sequence on two different payload types: both accepted.
         let a = sender.seal(b"frame-0", 0x10).unwrap();
@@ -1289,17 +1511,149 @@ mod tests {
     }
 
     #[test]
+    fn previous_key_capacity_rejects_rekey_without_evicting_live_grace_keys() {
+        let mut session =
+            Session::with_source_id([0x91; 8], 0x21).with_rekey_grace(Duration::from_secs(60));
+        let mut initial_key = [0u8; 32];
+        initial_key[..8].copy_from_slice(&0u64.to_le_bytes());
+        session.install_key(initial_key).expect("initial key");
+
+        for generation in 1..=MAX_PREVIOUS_KEY_EPOCHS as u64 {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&generation.to_le_bytes());
+            session.install_key(key).expect("within previous-key capacity");
+        }
+
+        assert_eq!(session.prev_keys.len(), MAX_PREVIOUS_KEY_EPOCHS);
+        let active_key_before = *session
+            .session_key
+            .as_ref()
+            .expect("active key remains installed")
+            .base_key;
+        session.nonce_counter = 23;
+        let mut next_key = [0u8; 32];
+        next_key[..8].copy_from_slice(&((MAX_PREVIOUS_KEY_EPOCHS as u64) + 1).to_le_bytes());
+
+        assert!(matches!(
+            session.preflight_install_key(&next_key),
+            Err(WireError::PreviousKeyCapacityExceeded)
+        ));
+        assert!(matches!(
+            session.install_key(next_key),
+            Err(WireError::PreviousKeyCapacityExceeded)
+        ));
+        assert_eq!(session.prev_keys.len(), MAX_PREVIOUS_KEY_EPOCHS);
+        assert_eq!(session.nonce_counter(), 23);
+        assert_eq!(session.current_key_epoch, MAX_PREVIOUS_KEY_EPOCHS as u32);
+        assert_eq!(
+            *session
+                .session_key
+                .as_ref()
+                .expect("active key remains installed")
+                .base_key,
+            active_key_before
+        );
+    }
+
+    #[cfg(feature = "consent")]
+    #[test]
+    fn consent_fingerprint_verification_masks_expired_previous_key_without_tick() {
+        let grace = Duration::from_millis(10);
+        let mut session = Session::with_source_id([9; 8], 0x14).with_rekey_grace(grace);
+        session
+            .install_key([0xE5; 32])
+            .expect("initial key");
+        let request_id = 77;
+        let old_fingerprint = session
+            .session_fingerprint(request_id)
+            .expect("initial fingerprint");
+
+        session
+            .install_key([0xF6; 32])
+            .expect("rekey");
+        assert!(
+            session.verify_fingerprint_either_epoch(request_id, &old_fingerprint),
+            "the previous fingerprint remains valid during grace"
+        );
+
+        std::thread::sleep(grace + Duration::from_millis(20));
+
+        assert!(
+            !session.verify_fingerprint_either_epoch(request_id, &old_fingerprint),
+            "expired previous fingerprint must not verify without an explicit tick"
+        );
+        assert_eq!(
+            session.prev_keys.len(),
+            1,
+            "read-only verify must not mutate storage"
+        );
+    }
+
+    #[test]
+    fn open_lazily_expires_prev_key_after_grace_without_explicit_tick() {
+        let mut sender = Session::with_source_id([7; 8], 0x12);
+        let mut receiver =
+            Session::with_source_id([7; 8], 0x12).with_rekey_grace(Duration::from_millis(10));
+        sender
+            .install_key([0xA1; 32])
+            .expect("initial sender key");
+        receiver
+            .install_key([0xA1; 32])
+            .expect("initial receiver key");
+
+        let sealed_old = sender.seal(b"old-generation", 0x10).unwrap();
+        receiver
+            .install_key([0xB2; 32])
+            .expect("receiver rekey");
+        assert_eq!(receiver.prev_keys.len(), 1);
+
+        std::thread::sleep(Duration::from_millis(30));
+
+        // No explicit receiver.tick(): open() must expire the old key before
+        // attempting AEAD verification, rather than accepting stale traffic.
+        assert!(receiver.open(&sealed_old).is_err());
+        assert!(receiver.prev_keys.is_empty());
+    }
+
+    #[test]
+    fn seal_lazily_reaps_expired_previous_keys() {
+        let mut session =
+            Session::with_source_id([8; 8], 0x13).with_rekey_grace(Duration::from_millis(10));
+        session
+            .install_key([0xC3; 32])
+            .expect("initial key");
+        session
+            .install_key([0xD4; 32])
+            .expect("rekey");
+        assert_eq!(session.prev_keys.len(), 1);
+
+        std::thread::sleep(Duration::from_millis(30));
+        session.seal(b"current-generation", 0x10).unwrap();
+
+        assert!(
+            session.prev_keys.is_empty(),
+            "seal() must reap expired previous keys even without an explicit tick"
+        );
+    }
+
+    #[test]
     fn tick_expires_prev_key_after_grace() {
         let mut sender = Session::with_source_id([6; 8], 0xFF);
         let mut receiver =
             Session::with_source_id([6; 8], 0xFF).with_rekey_grace(Duration::from_millis(1));
-        sender.install_key([0xAA; 32]);
-        receiver.install_key([0xAA; 32]);
+        sender
+            .install_key([0xAA; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0xAA; 32])
+            .expect("test key installation");
 
         let sealed_old = sender.seal(b"old", 0x10).unwrap();
 
         // Rekey receiver with ~1ms grace.
-        receiver.install_key([0xBB; 32]);
+        receiver
+            .install_key([0xBB; 32])
+            .expect("test key installation");
         std::thread::sleep(Duration::from_millis(5));
         receiver.tick();
 

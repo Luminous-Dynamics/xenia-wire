@@ -25,6 +25,44 @@ fn sample_frame(id: u64) -> Frame {
     }
 }
 
+/// K1 -> K2 -> K1 after the grace window must not recreate the old
+/// effective AEAD key, even though the wire nonce bytes repeat.
+#[test]
+fn historical_key_reactivation_after_grace_uses_a_new_traffic_key() {
+    let grace = Duration::from_millis(10);
+    let key_one = [0x44; 32];
+    let key_two = [0x55; 32];
+    let mut sender = Session::with_source_id([0x91; 8], 0xA4).with_rekey_grace(grace);
+    let mut receiver = Session::with_source_id([0x91; 8], 0xA4).with_rekey_grace(grace);
+
+    sender.install_key(key_one).expect("initial sender key");
+    receiver.install_key(key_one).expect("initial receiver key");
+    let old_k1_envelope = seal_frame(&sample_frame(0), &mut sender).unwrap();
+
+    sender.install_key(key_two).expect("sender K2");
+    receiver.install_key(key_two).expect("receiver K2");
+    std::thread::sleep(Duration::from_millis(20));
+    sender.tick();
+    receiver.tick();
+
+    // K1 is no longer retained as a previous key. Reinstalling it is a new
+    // generation, not a return to the first K1 traffic key.
+    sender.install_key(key_one).expect("sender K1 reactivation");
+    receiver
+        .install_key(key_one)
+        .expect("receiver K1 reactivation");
+    let new_k1_envelope = seal_frame(&sample_frame(1), &mut sender).unwrap();
+
+    // The existing wire nonce layout and reset counter produce the same nonce
+    // bytes. The generation-specific AEAD key is what prevents pair reuse.
+    assert_eq!(&old_k1_envelope[..12], &new_k1_envelope[..12]);
+    assert!(open_frame(&new_k1_envelope, &mut receiver).is_ok());
+    assert!(matches!(
+        open_frame(&old_k1_envelope, &mut receiver),
+        Err(WireError::OpenFailed)
+    ));
+}
+
 /// The primary regression: advance `highest` far under the old key,
 /// then rekey. The new-key sender starts at seq=0 and the receiver
 /// MUST accept all of it — the old key's replay state is no longer
@@ -33,8 +71,12 @@ fn sample_frame(id: u64) -> Frame {
 fn rekey_with_high_old_sequence_does_not_false_reject_new_stream() {
     let mut sender = Session::with_source_id([0x11; 8], 0xAA);
     let mut receiver = Session::with_source_id([0x11; 8], 0xAA);
-    sender.install_key([0x33; 32]);
-    receiver.install_key([0x33; 32]);
+    sender
+        .install_key([0x33; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0x33; 32])
+        .expect("test key installation");
 
     // Seal 1_000 frames under the initial key. Receiver's replay
     // state advances to highest=999 for the FRAME stream under
@@ -47,9 +89,10 @@ fn rekey_with_high_old_sequence_does_not_false_reject_new_stream() {
     // Rekey both sides. Sender resets nonce_counter to 0; epoch
     // advances 0 → 1.
     let new_key = [0x55; 32];
-    sender.install_key(new_key);
-    receiver.install_key(new_key);
-
+    sender.install_key(new_key).expect("test key installation");
+    receiver
+        .install_key(new_key)
+        .expect("test key installation");
     // Now seal 200 frames under the new key starting at seq=0.
     // Before the fix, all of these would have been rejected by the
     // receiver's stale replay state (highest=999, delta > 64).
@@ -70,8 +113,12 @@ fn rekey_with_high_old_sequence_does_not_false_reject_new_stream() {
 fn replay_under_prev_key_during_grace_is_rejected() {
     let mut sender = Session::with_source_id([0x22; 8], 0xBB);
     let mut receiver = Session::with_source_id([0x22; 8], 0xBB);
-    sender.install_key([0x44; 32]);
-    receiver.install_key([0x44; 32]);
+    sender
+        .install_key([0x44; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0x44; 32])
+        .expect("test key installation");
 
     // Seal + deliver one envelope under the initial key.
     let sealed_old = seal_frame(&sample_frame(0), &mut sender).unwrap();
@@ -81,8 +128,12 @@ fn replay_under_prev_key_during_grace_is_rejected() {
     // rekeys too. During the grace window the receiver still has
     // the old key available, so the old envelope *could* decrypt —
     // but replay protection must still catch it as a duplicate.
-    sender.install_key([0x77; 32]);
-    receiver.install_key([0x77; 32]);
+    sender
+        .install_key([0x77; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0x77; 32])
+        .expect("test key installation");
 
     // Replay the old envelope. Must reject.
     let replay_result = open_frame(&sealed_old, &mut receiver);
@@ -99,16 +150,24 @@ fn replay_under_prev_key_during_grace_is_rejected() {
 fn in_flight_old_key_envelope_opens_after_rekey() {
     let mut sender = Session::with_source_id([0x33; 8], 0xCC);
     let mut receiver = Session::with_source_id([0x33; 8], 0xCC);
-    sender.install_key([0x88; 32]);
-    receiver.install_key([0x88; 32]);
+    sender
+        .install_key([0x88; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0x88; 32])
+        .expect("test key installation");
 
     // Sender seals a frame under the initial key — but we hold it
     // instead of delivering immediately (simulating in-flight).
     let in_flight = seal_frame(&sample_frame(0), &mut sender).unwrap();
 
     // Rekey both sides. New-key traffic can now start.
-    sender.install_key([0x99; 32]);
-    receiver.install_key([0x99; 32]);
+    sender
+        .install_key([0x99; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0x99; 32])
+        .expect("test key installation");
     let new_key_frame = seal_frame(&sample_frame(1), &mut sender).unwrap();
 
     // Now deliver both — in-flight old-key first, then new-key.
@@ -132,8 +191,12 @@ fn tick_reclaims_old_epoch_replay_state_after_grace() {
     let mut sender = Session::with_source_id([0x44; 8], 0xDD);
     let mut receiver =
         Session::with_source_id([0x44; 8], 0xDD).with_rekey_grace(Duration::from_millis(10));
-    sender.install_key([0xAA; 32]);
-    receiver.install_key([0xAA; 32]);
+    sender
+        .install_key([0xAA; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0xAA; 32])
+        .expect("test key installation");
 
     // Populate the epoch=0 replay window.
     for i in 0..5 {
@@ -143,8 +206,8 @@ fn tick_reclaims_old_epoch_replay_state_after_grace() {
 
     // Rekey.
     let new_key = [0xBB; 32];
-    sender.install_key(new_key);
-    receiver.install_key(new_key);
+    sender.install_key(new_key).expect("test key installation");
+    receiver.install_key(new_key).expect("test key installation");
     // Receiver still has both epoch=0 and epoch=1 replay state:
     // epoch=0 retains its pre-rekey history, epoch=1 starts empty
     // (the sample_frame(0) we're about to seal creates it).
@@ -173,9 +236,8 @@ fn ten_rekeys_with_high_sequences_all_succeed() {
     let mut receiver = Session::with_source_id([0x55; 8], 0xEE);
     let mut key = [0x00; 32];
     key[0] = 1;
-    sender.install_key(key);
-    receiver.install_key(key);
-
+    sender.install_key(key).expect("test key installation");
+    receiver.install_key(key).expect("test key installation");
     for rekey in 0..10 {
         // 500 frames per epoch.
         for i in 0..500 {
@@ -186,8 +248,8 @@ fn ten_rekeys_with_high_sequences_all_succeed() {
             );
         }
         key[0] = (rekey + 2) as u8; // new key each time
-        sender.install_key(key);
-        receiver.install_key(key);
+        sender.install_key(key).expect("test key installation");
+        receiver.install_key(key).expect("test key installation");
     }
 }
 
@@ -206,9 +268,8 @@ fn rekey_past_256_epochs_with_tick_never_stalls() {
     let mut receiver = Session::with_source_id([0x66; 8], 0x01).with_rekey_grace(grace);
     let mut key = [0u8; 32];
     key[0] = 1;
-    sender.install_key(key);
-    receiver.install_key(key);
-
+    sender.install_key(key).expect("test key installation");
+    receiver.install_key(key).expect("test key installation");
     for rekey in 0..300u32 {
         for i in 0..4u64 {
             let s = seal_frame(&sample_frame(i), &mut sender).unwrap();
@@ -227,8 +288,8 @@ fn rekey_past_256_epochs_with_tick_never_stalls() {
         receiver.tick();
 
         key[0] = key[0].wrapping_add(1).max(1); // never install an all-zero key
-        sender.install_key(key);
-        receiver.install_key(key);
+        sender.install_key(key).expect("test key installation");
+        receiver.install_key(key).expect("test key installation");
     }
 }
 
@@ -243,17 +304,29 @@ fn envelope_from_two_rekeys_back_opens_within_its_own_grace_window() {
     let grace = Duration::from_secs(5); // generous -- both rekeys land well inside it
     let mut sender = Session::with_source_id([0x77; 8], 0x02).with_rekey_grace(grace);
     let mut receiver = Session::with_source_id([0x77; 8], 0x02).with_rekey_grace(grace);
-    sender.install_key([0x11; 32]);
-    receiver.install_key([0x11; 32]);
+    sender
+        .install_key([0x11; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0x11; 32])
+        .expect("test key installation");
 
     // Seal one envelope under the very first key, then hold it
     // in-flight through two subsequent rekeys.
     let oldest_in_flight = seal_frame(&sample_frame(0), &mut sender).unwrap();
 
-    sender.install_key([0x22; 32]);
-    receiver.install_key([0x22; 32]);
-    sender.install_key([0x33; 32]);
-    receiver.install_key([0x33; 32]);
+    sender
+        .install_key([0x22; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0x22; 32])
+        .expect("test key installation");
+    sender
+        .install_key([0x33; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0x33; 32])
+        .expect("test key installation");
 
     // Current key is now 0x33; 0x11 and 0x22 are both still pending
     // previous keys within the grace window.

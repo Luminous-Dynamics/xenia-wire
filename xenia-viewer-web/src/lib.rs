@@ -75,7 +75,9 @@ impl WasmSession {
         let arr: [u8; 32] = key
             .try_into()
             .map_err(|_| JsError::new("xenia: key must be exactly 32 bytes"))?;
-        self.inner.install_key(arr);
+        self.inner
+            .install_key(arr)
+            .map_err(|error| JsError::new(&error.to_string()))?;
         Ok(())
     }
 
@@ -319,8 +321,8 @@ impl WasmConsentCeremony {
         // (sticky), which would make every `observe_consent` a no-op.
         let mut tech = Session::builder().require_consent(true).build();
         let mut user = Session::builder().require_consent(true).build();
-        tech.install_key(key);
-        user.install_key(key);
+        tech.install_key(key).expect("initial technician key");
+        user.install_key(key).expect("initial user key");
         Self {
             tech,
             user,
@@ -624,8 +626,8 @@ impl WasmViewer {
         // demo-focused MVP viewer.
         let mut sender = Session::new();
         let mut receiver = Session::new();
-        sender.install_key(key);
-        receiver.install_key(key);
+        sender.install_key(key).expect("initial viewer sender key");
+        receiver.install_key(key).expect("initial viewer receiver key");
         Self {
             sender,
             receiver,

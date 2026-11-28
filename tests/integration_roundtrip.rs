@@ -12,8 +12,8 @@ use xenia_wire::{
 fn paired_sessions(key: [u8; 32]) -> (Session, Session) {
     let mut sender = Session::with_source_id([0x11; 8], 0x42);
     let mut receiver = Session::with_source_id([0x11; 8], 0x42);
-    sender.install_key(key);
-    receiver.install_key(key);
+    sender.install_key(key).expect("test key installation");
+    receiver.install_key(key).expect("test key installation");
     (sender, receiver)
 }
 
@@ -65,8 +65,12 @@ fn replay_rejected_by_sliding_window() {
 fn wrong_key_rejected() {
     let mut sender = Session::with_source_id([0x22; 8], 0x43);
     let mut receiver = Session::with_source_id([0x22; 8], 0x43);
-    sender.install_key([0x77; 32]);
-    receiver.install_key([0x88; 32]);
+    sender
+        .install_key([0x77; 32])
+        .expect("test key installation");
+    receiver
+        .install_key([0x88; 32])
+        .expect("test key installation");
 
     let frame = sample_frame();
     let sealed = seal_frame(&frame, &mut sender).unwrap();

@@ -1,0 +1,167 @@
+{
+  "schema": "xenia-wire-benchmark-preregistration-v1",
+  "id": "XW-KEY-EPOCH-001",
+  "title": "Generation-separated AEAD key schedule",
+  "status": "preregistered_unmeasured",
+  "subject": {
+    "repository": "Luminous-Dynamics/xenia-wire",
+    "branch": "fix/rekey-epoch-separated-aead-key-v1",
+    "scope": "Same wire nonce layout; BLAKE3-derived effective AEAD key after generation zero; cached per generation."
+  },
+  "hypothesis": [
+    "Historical base-key reactivation never recreates an effective AEAD key within one live Session generation history.",
+    "The BLAKE3 key derivation is paid once at installation, not once per seal/open.",
+    "Steady-state seal/open throughput after rekey is statistically indistinguishable from the same implementation's generation-zero path within a predeclared 5% tolerance on the same runner."
+  ],
+  "benchmark": {
+    "implementation": "benches/key_epoch_rekey.rs",
+    "command": "cargo bench --bench key_epoch_rekey",
+    "generations": [
+      0,
+      1,
+      8,
+      64
+    ],
+    "payload_bytes": [
+      64,
+      1024,
+      4096,
+      65536
+    ],
+    "operations": [
+      "seal",
+      "seal+open roundtrip",
+      "one-time generation installation"
+    ],
+    "metrics": [
+      "p50_ns",
+      "p95_ns",
+      "p99_ns",
+      "throughput_bytes_per_second",
+      "cpu_cycles_per_operation_if_available",
+      "allocations_per_operation_if_available",
+      "install_preflight_latency_vs_live_previous_key_count",
+      "open_latency_vs_live_previous_key_count",
+      "grace_expiry_reap_latency_vs_live_previous_key_count"
+    ],
+    "controls": [
+      "Same compiler, optimization flags, machine, affinity, power mode and thermal state.",
+      "Use at least 30 independent Criterion samples per case and retain raw output.",
+      "Separate generation-install measurements from steady-state seal/open.",
+      "Report confidence intervals and baseline commit SHA; do not compare across unlike runners.",
+      "Record the exact effective payload length and avoid mixing frame construction into timed seal/open paths."
+    ],
+    "previous_key_history_depths": [
+      0,
+      1,
+      32,
+      64,
+      128,
+      256
+    ]
+  },
+  "correctness": {
+    "required": [
+      "generation zero preserves existing initial-key known-answer vectors",
+      "same active base-key reinstall is a no-op",
+      "K1 generation 0 -> K2 generation 1 -> K1 generation 2 changes the effective AEAD key",
+      "K1 old ciphertext cannot open after K1 is reactivated in a new generation once old grace state expires",
+      "old-generation in-flight ciphertext still opens during that generation's configured grace window",
+      "previous-generation ciphertext replay remains rejected by its own replay window",
+      "generation overflow returns KeyEpochExhausted without mutating the active key or nonce counter",
+      "all key material and cached derived traffic keys are zeroized on drop/expiry",
+      "duplicate active base-key installation remains a true no-op even when the generation counter is exhausted",
+      "multi-lane callers preflight all four lane generations before mutating any lane"
+    ],
+    "negative_controls": [
+      "historical-key reactivation using the raw base key (unsafe mutant)",
+      "wrapping key generation at u32::MAX",
+      "deriving on one peer but not the other",
+      "using current generation for a previous-key grace open",
+      "clearing previous generation state before grace expiry",
+      "reinstalling current base key and resetting nonce/replay state",
+      "partial lane installation where a later lane is already at u32::MAX",
+      "duplicate active-key installation at u32::MAX incorrectly advances generation"
+    ]
+  },
+  "targets": {
+    "steady_state_regression_max_fraction": 0.05,
+    "interpretation": "Provisional acceptance target versus generation-zero path on the same runner, not a measured result.",
+    "key_installation": "Report measured p50/p95/p99; no target until a repeatable baseline is collected."
+  },
+  "claim_boundary": [
+    "No benchmark result is claimed by this preregistration.",
+    "The live-session generation KDF does not solve process restart, VM snapshot rollback, cloned-session state or cross-direction traffic-key reuse.",
+    "BLAKE3 derivation is an engineering key schedule, not a proof of ChaCha20-Poly1305 or BLAKE3 cryptographic security.",
+    "Both peers must follow the same authenticated rekey generation sequence.",
+    "The implementation rejects a new rekey at 256 live previous generations; it does not shorten the grace period by evicting still-live keys."
+  ],
+  "related": [
+    "xenia-wire#75",
+    "xenia-wire#121"
+  ],
+  "additional_scenarios": [
+    {
+      "id": "XW-KEY-EPOCH-011",
+      "name": "duplicate-current-base-key-at-generation-exhaustion",
+      "expected": "NoOpWithoutGenerationAdvance",
+      "assert": [
+        "install_returns_ok",
+        "generation_unchanged",
+        "nonce_counter_unchanged",
+        "no_previous_key_added"
+      ]
+    },
+    {
+      "id": "XW-KEY-EPOCH-012",
+      "name": "multi-lane-preflight-finds-generation-exhaustion",
+      "expected": "NoLaneMutated",
+      "assert": [
+        "preflight_all_lanes_before_install",
+        "if_any_lane_exhausted_no_key_install_occurs",
+        "all_lane_generations_unchanged"
+      ]
+    },
+    {
+      "id": "XW-KEY-EPOCH-013",
+      "name": "open-after-previous-key-grace-without-explicit-tick",
+      "expected": "ExpiredPreviousKeyRejected",
+      "assert": [
+        "open_calls_tick_before_key_lookup",
+        "old_ciphertext_rejected",
+        "previous_replay_epoch_reaped"
+      ]
+    },
+    {
+      "id": "XW-KEY-EPOCH-014",
+      "name": "seal-reaps-expired-previous-key-history",
+      "expected": "ExpiredHistoryReaped",
+      "assert": [
+        "seal_calls_tick_before_key_use",
+        "expired_previous_keys_removed"
+      ]
+    },
+    {
+      "id": "XW-KEY-EPOCH-015",
+      "name": "read-only-consent-verify-after-grace",
+      "expected": "ExpiredPreviousFingerprintRejected",
+      "assert": [
+        "verify_checks_expiry_without_mutation",
+        "expired_key_fingerprint_does_not_match",
+        "current_and_previous_compare_work_not_short_circuited"
+      ]
+    },
+    {
+      "id": "XW-KEY-EPOCH-016",
+      "name": "previous-key-history-capacity",
+      "expected": "FailClosedWithoutMutation",
+      "assert": [
+        "capacity_is_256",
+        "new_rekey_rejected_when_all_entries_live",
+        "no_still_valid_key_evicted",
+        "active_key_and_nonce_unchanged",
+        "multi_lane_preflight_detects_capacity"
+      ]
+    }
+  ]
+}

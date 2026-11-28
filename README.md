@@ -100,9 +100,8 @@ use xenia_wire::{Session, seal_frame, open_frame, Frame};
 let key = [0xAB; 32];
 let mut sender = Session::new();
 let mut receiver = Session::new();
-sender.install_key(key);
-receiver.install_key(key);
-
+sender.install_key(key).expect("initial session key");
+receiver.install_key(key).expect("initial session key");
 // Seal a frame on the sender side.
 let frame = Frame {
     frame_id: 1,
@@ -165,7 +164,7 @@ Then call `seal` / `open` generically:
 use xenia_wire::{seal, open, Session};
 
 let mut session = Session::new();
-session.install_key([0; 32]);
+session.install_key([0; 32])?;
 
 let payload = MyPayload { data: vec![1, 2, 3] };
 let sealed = seal(&payload, &mut session, 0x30)?;

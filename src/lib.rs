@@ -10,8 +10,8 @@
 //!
 //! ## What this crate provides
 //!
-//! - **[`Session`]** — minimal AEAD session state: a current key, an
-//!   optional previous key with grace period for rekey, per-session
+//! - **[`Session`]** — minimal AEAD session state: a current key, a
+//!   bounded set of previous keys with per-generation grace periods for rekey, per-session
 //!   random `source_id` + `epoch`, monotonic nonce counter, and a
 //!   64-slot sliding replay window.
 //! - **[`ReplayWindow`]** — sliding-window replay protection keyed by
@@ -46,8 +46,8 @@
 //! let key = [0xAB; 32];
 //! let mut sender = Session::new();
 //! let mut receiver = Session::new();
-//! sender.install_key(key);
-//! receiver.install_key(key);
+//! sender.install_key(key).expect("initial sender key");
+//! receiver.install_key(key).expect("initial receiver key");
 //!
 //! let frame = Frame {
 //!     frame_id: 1,
@@ -119,7 +119,7 @@ pub use payload_types::{
 pub use replay_window::{DEFAULT_WINDOW_BITS, MAX_WINDOW_BITS, ReplayWindow, WINDOW_BITS};
 #[cfg(all(feature = "consent", feature = "bench-internals"))]
 pub use session::ct_eq_32_for_bench;
-pub use session::{DEFAULT_REKEY_GRACE, Session, SessionBuilder};
+pub use session::{DEFAULT_REKEY_GRACE, MAX_PREVIOUS_KEY_EPOCHS, Session, SessionBuilder};
 
 pub use frame::Sealable;
 pub use wire::{envelope_payload_type, open, seal};
