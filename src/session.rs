@@ -455,9 +455,15 @@ impl Session {
         // original single-`prev_session_key` version of this function
         // for the full rationale, preserved here across however many
         // previous keys are currently pending).
+        let now = Instant::now();
         for pk in &self.prev_keys {
             let fp = self.session_fingerprint_from_key(request_id, &pk.key.aead_key);
-            any_match |= ct_eq_32(&fp, claimed);
+            // Keep the compare work for every retained key, but mask expired
+            // generations out of the result. Public verify helpers take
+            // &self, so they cannot reap the Vec; grace validity must not
+            // depend on an unrelated caller having invoked tick().
+            let within_grace = now <= pk.expires_at;
+            any_match |= ct_eq_32(&fp, claimed) & within_grace;
         }
         any_match
     }
@@ -628,6 +634,8 @@ impl Session {
         event: ConsentEvent,
     ) -> Result<crate::consent::ConsentState, crate::consent::ConsentViolation> {
         use crate::consent::{ConsentState, ConsentViolation};
+
+        self.tick();
 
         // LegacyBypass is sticky — all events are no-ops.
         if self.consent_state == ConsentState::LegacyBypass {
@@ -1476,6 +1484,37 @@ mod tests {
         let b = sender.seal(b"input-0", 0x11).unwrap();
         assert!(receiver.open(&a).is_ok());
         assert!(receiver.open(&b).is_ok());
+    }
+
+    #[cfg(feature = "consent")]
+    #[test]
+    fn consent_fingerprint_verification_masks_expired_previous_key_without_tick() {
+        let grace = Duration::from_millis(10);
+        let mut session =
+            Session::with_source_id([9; 8], 0x14).with_rekey_grace(grace);
+        session
+            .install_key([0xE5; 32])
+            .expect("initial key");
+        let request_id = 77;
+        let old_fingerprint = session
+            .session_fingerprint(request_id)
+            .expect("initial fingerprint");
+
+        session
+            .install_key([0xF6; 32])
+            .expect("rekey");
+        assert!(
+            session.verify_fingerprint_either_epoch(request_id, &old_fingerprint),
+            "the previous fingerprint remains valid during grace"
+        );
+
+        std::thread::sleep(grace + Duration::from_millis(20));
+
+        assert!(
+            !session.verify_fingerprint_either_epoch(request_id, &old_fingerprint),
+            "expired previous fingerprint must not verify without an explicit tick"
+        );
+        assert!(session.prev_keys.len() == 1, "read-only verify must not mutate storage");
     }
 
     #[test]
