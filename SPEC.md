@@ -880,7 +880,7 @@ sub-cases (per §11, do not leak sub-case detail).
 #### 12.3.1 Session fingerprint (draft-03, mandatory)
 
 Every signed consent body carries a 32-byte `session_fingerprint`
-derived locally by each peer from the current AEAD session key. It
+derived locally by each peer from the current effective AEAD traffic key. It
 cryptographically binds the signed body to a specific session AND a
 specific ceremony, preventing replay of a captured `ConsentRequest`
 / `ConsentResponse` / `ConsentRevocation` into a different session
@@ -890,7 +890,7 @@ Derivation (HKDF-SHA-256 per RFC 5869):
 
 ```text
 salt = b"xenia-session-fingerprint-v1"      (28 bytes ASCII)
-ikm  = current AEAD session_key              (32 bytes)
+ikm  = current effective AEAD traffic key     (32 bytes)
 info = source_id || epoch || request_id_be   (8 + 1 + 8 = 17 bytes)
   source_id      : 8 bytes, same as stored on the Session
                    (bytes [0..6] project into the nonce — see §3)
@@ -901,7 +901,7 @@ output = HKDF-SHA-256.expand(PRK(salt, ikm), info, 32)   (32 bytes)
 ```
 
 Both peers derive the same fingerprint from their own copy of the
-session key. On the send side the signer MUST derive the fingerprint
+effective AEAD traffic key. On the send side the signer MUST derive the fingerprint
 and place it in `core.session_fingerprint` before computing the
 signature. On the receive side the verifier MUST re-derive locally
 and compare in constant time; a mismatch MUST be treated the same as
@@ -931,15 +931,17 @@ return leaks timing information about the fingerprint byte-by-byte.
 The reference implementation ships such a loop in
 `src/session.rs::ct_eq_32`.
 
-**Rekey interaction.** The fingerprint binds to the *current* AEAD
-session key. On rekey the fingerprint for the same `request_id`
-changes. Consent messages signed under the old key remain
-verifiable ONLY during the previous-key grace window (§6.2), and
-ONLY against the receiver's prev-key-derived fingerprint.
+**Rekey interaction.** The fingerprint binds to the *current effective*
+AEAD traffic key. Each rekey generation has a distinct effective key, even
+when a historical base key is later reinstalled. Therefore the fingerprint
+for the same `request_id` changes across every genuine generation advance.
+Consent messages signed under the old effective key remain verifiable ONLY
+during the previous-key grace window (§6.2), and ONLY against the receiver's
+previous-generation effective-key fingerprint.
 
 A receiver implementing fingerprint verification during the rekey
 grace window MUST derive fingerprints against **both** the current
-and the previous session keys unconditionally, and MUST combine
+and every still-retained previous-generation effective key unconditionally, and MUST combine
 the constant-time compares with a non-short-circuiting bitwise OR.
 Naïve "derive against current; if no match, derive against prev"
 logic creates a timing distinguisher observable by an on-path
