@@ -164,7 +164,7 @@ Then call `seal` / `open` generically:
 use xenia_wire::{seal, open, Session};
 
 let mut session = Session::new();
-session.install_key([0; 32]);
+session.install_key([0; 32])?;
 
 let payload = MyPayload { data: vec![1, 2, 3] };
 let sealed = seal(&payload, &mut session, 0x30)?;
