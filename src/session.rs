@@ -836,7 +836,9 @@ impl Session {
             self.can_seal_frame()?;
         }
 
-        let key = self.session_key.as_ref().ok_or(WireError::NoSessionKey)?;
+        if self.session_key.is_none() {
+            return Err(WireError::NoSessionKey);
+        }
 
         // The nonce embeds only the low 32 bits of the counter. Once the
         // counter reaches 2^32, the next seal would wrap to sequence 0
@@ -856,6 +858,7 @@ impl Session {
         nonce_bytes[7] = self.epoch;
         nonce_bytes[8..12].copy_from_slice(&seq.to_le_bytes());
 
+        let key = self.session_key.as_ref().ok_or(WireError::NoSessionKey)?;
         let cipher = ChaCha20Poly1305::new((&*key.aead_key).into());
         let nonce = Nonce::from(nonce_bytes);
         let ciphertext = cipher
@@ -1165,10 +1168,10 @@ mod tests {
         session.current_key_epoch = u32::MAX;
         session.nonce_counter = 9;
 
-        assert_eq!(
+        assert!(matches!(
             session.preflight_install_key(&[0x22; 32]),
             Err(WireError::KeyEpochExhausted)
-        );
+        ));
         assert_eq!(session.current_key_epoch, u32::MAX);
         assert_eq!(session.nonce_counter(), 9);
         assert!(session
@@ -1185,10 +1188,7 @@ mod tests {
         session.current_key_epoch = u32::MAX;
         session.nonce_counter = 9;
 
-        assert_eq!(
-            session.preflight_install_key(&active_key),
-            Ok(())
-        );
+        assert!(session.preflight_install_key(&active_key).is_ok());
         session
             .install_key(active_key)
             .expect("duplicate active key must remain a no-op");
