@@ -55,13 +55,21 @@ use crate::consent::ConsentEvent;
 /// [`Session::with_rekey_grace`].
 pub const DEFAULT_REKEY_GRACE: Duration = Duration::from_secs(5);
 
+/// Key material for one authenticated rekey generation.
+///
+/// The base key remains the input to the consent/session fingerprint schedule.
+/// The cached AEAD key is derived once at installation and is used by seal/open
+/// for the lifetime of this generation.
+struct SessionKey {
+    base_key: Zeroizing<[u8; 32]>,
+    aead_key: Zeroizing<[u8; 32]>,
+}
+
 /// A superseded session key still within its rekey-grace window.
 ///
 /// `epoch` is also the generation used to derive the effective AEAD key.
-/// A previous copy of the same base key therefore remains cryptographically
-/// distinct from a later reinstallation of that base key.
 struct PrevKey {
-    key: Zeroizing<[u8; 32]>,
+    key: SessionKey,
     /// The `current_key_epoch` this key held while it was current, so
     /// [`ReplayWindow::drop_epoch`] can reclaim exactly its window
     /// state once `expires_at` passes.
@@ -76,8 +84,8 @@ struct PrevKey {
 /// `source_id` + `epoch`, then [`Session::install_key`] before the first
 /// seal or open.
 pub struct Session {
-    /// Current session key (wrapped in `Zeroizing` so drop wipes it).
-    session_key: Option<Zeroizing<[u8; 32]>>,
+    /// Current base key and its cached, generation-specific AEAD key.
+    session_key: Option<SessionKey>,
     /// Superseded session keys still within their own rekey-grace
     /// window, oldest first.
     ///
@@ -220,21 +228,23 @@ impl Session {
         // Reinstalling the active key is not a rekey and must not reset either
         // the nonce counter or the replay window.
         if let Some(current_key) = self.session_key.as_ref()
-            && ct_eq_32(current_key, &key)
+            && ct_eq_32(&current_key.base_key, &key)
         {
             return Ok(());
         }
 
-        if self.session_key.is_some() {
-            // Check exhaustion before moving the current key or changing state.
-            let next_epoch = self
-                .current_key_epoch
+        let next_epoch = if self.session_key.is_some() {
+            self.current_key_epoch
                 .checked_add(1)
-                .ok_or(WireError::KeyEpochExhausted)?;
-            let old_key = self
-                .session_key
-                .take()
-                .ok_or(WireError::NoSessionKey)?;
+                .ok_or(WireError::KeyEpochExhausted)?
+        } else {
+            self.current_key_epoch
+        };
+        // Derive once at installation, not on every frame/packet. Both key
+        // components are zeroized together when this generation expires.
+        let aead_key = derive_epoch_aead_key(&key, next_epoch);
+
+        if let Some(old_key) = self.session_key.take() {
             self.prev_keys.push(PrevKey {
                 key: old_key,
                 epoch: self.current_key_epoch,
@@ -242,7 +252,10 @@ impl Session {
             });
             self.current_key_epoch = next_epoch;
         }
-        self.session_key = Some(Zeroizing::new(key));
+        self.session_key = Some(SessionKey {
+            base_key: Zeroizing::new(key),
+            aead_key,
+        });
         self.key_established_at = Some(Instant::now());
         self.nonce_counter = 0;
         Ok(())
@@ -354,7 +367,7 @@ impl Session {
     #[cfg(feature = "consent")]
     pub fn session_fingerprint(&self, request_id: u64) -> Result<[u8; 32], WireError> {
         let key = self.session_key.as_ref().ok_or(WireError::NoSessionKey)?;
-        Ok(self.session_fingerprint_from_key(request_id, key))
+        Ok(self.session_fingerprint_from_key(request_id, &key.base_key))
     }
 
     /// Internal fingerprint derivation against an arbitrary 32-byte
@@ -406,7 +419,7 @@ impl Session {
     fn verify_fingerprint_either_epoch(&self, request_id: u64, claimed: &[u8; 32]) -> bool {
         let mut any_match = match self.session_key.as_ref() {
             Some(key) => {
-                let fp = self.session_fingerprint_from_key(request_id, key);
+                let fp = self.session_fingerprint_from_key(request_id, &key.base_key);
                 ct_eq_32(&fp, claimed)
             }
             None => false,
@@ -420,7 +433,7 @@ impl Session {
         // for the full rationale, preserved here across however many
         // previous keys are currently pending).
         for pk in &self.prev_keys {
-            let fp = self.session_fingerprint_from_key(request_id, &pk.key);
+            let fp = self.session_fingerprint_from_key(request_id, &pk.key.base_key);
             any_match |= ct_eq_32(&fp, claimed);
         }
         any_match
@@ -801,7 +814,6 @@ impl Session {
         }
 
         let key = self.session_key.as_ref().ok_or(WireError::NoSessionKey)?;
-        let aead_key = derive_epoch_aead_key(&**key, self.current_key_epoch);
 
         // The nonce embeds only the low 32 bits of the counter. Once the
         // counter reaches 2^32, the next seal would wrap to sequence 0
@@ -821,7 +833,7 @@ impl Session {
         nonce_bytes[7] = self.epoch;
         nonce_bytes[8..12].copy_from_slice(&seq.to_le_bytes());
 
-        let cipher = ChaCha20Poly1305::new((&*aead_key).into());
+        let cipher = ChaCha20Poly1305::new((&*key.aead_key).into());
         let nonce = Nonce::from(nonce_bytes);
         let ciphertext = cipher
             .encrypt(&nonce, plaintext)
@@ -873,16 +885,14 @@ impl Session {
         }
         let mut plaintext_and_epoch = None;
         if let Some(key) = self.session_key.as_ref() {
-            let aead_key = derive_epoch_aead_key(&**key, self.current_key_epoch);
-            let cipher = ChaCha20Poly1305::new((&*aead_key).into());
+            let cipher = ChaCha20Poly1305::new((&*key.aead_key).into());
             if let Ok(pt) = cipher.decrypt(nonce, ciphertext) {
                 plaintext_and_epoch = Some((pt, self.current_key_epoch));
             }
         }
         if plaintext_and_epoch.is_none() {
             for pk in self.prev_keys.iter().rev() {
-                let aead_key = derive_epoch_aead_key(&*pk.key, pk.epoch);
-                let cipher = ChaCha20Poly1305::new((&*aead_key).into());
+                let cipher = ChaCha20Poly1305::new((&*pk.key.aead_key).into());
                 if let Ok(pt) = cipher.decrypt(nonce, ciphertext) {
                     plaintext_and_epoch = Some((pt, pk.epoch));
                     break;
