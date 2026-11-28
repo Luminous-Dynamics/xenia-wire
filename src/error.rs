@@ -43,6 +43,12 @@ pub enum WireError {
     #[error("xenia wire: AEAD open failed")]
     OpenFailed,
 
+    /// The internal rekey generation is exhausted. The caller must terminate
+    /// this session and establish a fresh authenticated session rather than
+    /// wrapping the generation and reusing an old effective AEAD traffic key.
+    #[error("xenia wire: rekey generation exhausted — establish a fresh session")]
+    KeyEpochExhausted,
+
     /// The 32-bit nonce sequence space is exhausted. The caller must
     /// rekey before sealing more envelopes; continuing would wrap the
     /// sequence counter and cause nonce reuse, which catastrophically
