@@ -337,11 +337,11 @@ impl Session {
     /// Derive the 32-byte session fingerprint for a given `request_id`
     /// (SPEC draft-03 §12.3.1).
     ///
-    /// The fingerprint is HKDF-SHA-256 over the current session key:
+    /// The fingerprint is HKDF-SHA-256 over the current effective AEAD traffic key:
     ///
     /// ```text
     /// salt   = b"xenia-session-fingerprint-v1"
-    /// ikm    = current session_key   (32 bytes)
+    /// ikm    = current effective AEAD traffic key (32 bytes)
     /// info   = source_id || epoch || request_id.to_be_bytes()
     ///          (8 + 1 + 8 = 17 bytes)
     /// output = 32 bytes
@@ -369,11 +369,11 @@ impl Session {
     #[cfg(feature = "consent")]
     pub fn session_fingerprint(&self, request_id: u64) -> Result<[u8; 32], WireError> {
         let key = self.session_key.as_ref().ok_or(WireError::NoSessionKey)?;
-        Ok(self.session_fingerprint_from_key(request_id, &key.base_key))
+        Ok(self.session_fingerprint_from_key(request_id, &key.aead_key))
     }
 
     /// Internal fingerprint derivation against an arbitrary 32-byte
-    /// AEAD key. Private because the public surface only exposes
+    /// effective AEAD traffic key. Private because the public surface only exposes
     /// "derive against the current key"; verify-path probing of the
     /// previous key uses this helper internally.
     ///
@@ -421,7 +421,7 @@ impl Session {
     fn verify_fingerprint_either_epoch(&self, request_id: u64, claimed: &[u8; 32]) -> bool {
         let mut any_match = match self.session_key.as_ref() {
             Some(key) => {
-                let fp = self.session_fingerprint_from_key(request_id, &key.base_key);
+                let fp = self.session_fingerprint_from_key(request_id, &key.aead_key);
                 ct_eq_32(&fp, claimed)
             }
             None => false,
@@ -435,7 +435,7 @@ impl Session {
         // for the full rationale, preserved here across however many
         // previous keys are currently pending).
         for pk in &self.prev_keys {
-            let fp = self.session_fingerprint_from_key(request_id, &pk.key.base_key);
+            let fp = self.session_fingerprint_from_key(request_id, &pk.key.aead_key);
             any_match |= ct_eq_32(&fp, claimed);
         }
         any_match
