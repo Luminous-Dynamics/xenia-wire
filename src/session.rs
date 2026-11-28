@@ -60,10 +60,10 @@ pub const DEFAULT_REKEY_GRACE: Duration = Duration::from_secs(5);
 /// Maximum number of superseded traffic-key generations retained during grace.
 ///
 /// At the default 5-second grace and reference rekey cadence (about one rekey
-/// per four frames), this is deliberately well above the expected 30–50
-/// simultaneously pending generations. Exhaustion rejects a new rekey rather
+/// per four frames), this is well above the expected 30–50 simultaneously
+/// pending generations and covers roughly 150 generations at 120 frames/second. Exhaustion rejects a new rekey rather
 /// than silently evicting a still-valid in-flight key.
-pub const MAX_PREVIOUS_KEY_EPOCHS: usize = 1_024;
+pub const MAX_PREVIOUS_KEY_EPOCHS: usize = 256;
 
 /// Key material for one authenticated rekey generation.
 ///
