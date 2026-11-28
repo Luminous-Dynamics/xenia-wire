@@ -1164,7 +1164,9 @@ mod tests {
     #[test]
     fn preflight_rejects_generation_exhaustion_without_mutating_session() {
         let mut session = Session::new();
-        session.install_key([0x11; 32]).expect("initial key install");
+        session
+            .install_key([0x11; 32])
+            .expect("initial key install");
         session.current_key_epoch = u32::MAX;
         session.nonce_counter = 9;
 
@@ -1174,17 +1176,21 @@ mod tests {
         ));
         assert_eq!(session.current_key_epoch, u32::MAX);
         assert_eq!(session.nonce_counter(), 9);
-        assert!(session
-            .session_key
-            .as_ref()
-            .is_some_and(|active| *active.base_key == [0x11; 32]));
+        assert!(
+            session
+                .session_key
+                .as_ref()
+                .is_some_and(|active| *active.base_key == [0x11; 32])
+        );
     }
 
     #[test]
     fn duplicate_active_key_remains_noop_at_generation_exhaustion() {
         let mut session = Session::new();
         let active_key = [0x11; 32];
-        session.install_key(active_key).expect("initial key install");
+        session
+            .install_key(active_key)
+            .expect("initial key install");
         session.current_key_epoch = u32::MAX;
         session.nonce_counter = 9;
 
@@ -1312,8 +1318,12 @@ mod tests {
     fn seal_open_roundtrip() {
         let mut sender = Session::with_source_id([1; 8], 0xAA);
         let mut receiver = Session::with_source_id([1; 8], 0xAA);
-        sender.install_key([0x33; 32]).expect("test key installation");
-        receiver.install_key([0x33; 32]).expect("test key installation");
+        sender
+            .install_key([0x33; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x33; 32])
+            .expect("test key installation");
 
         let sealed = sender.seal(b"hello xenia", 0x10).unwrap();
         let opened = receiver.open(&sealed).unwrap();
@@ -1389,15 +1399,21 @@ mod tests {
     fn rekey_preserves_old_envelopes_during_grace() {
         let mut sender = Session::with_source_id([2; 8], 0xBB);
         let mut receiver = Session::with_source_id([2; 8], 0xBB);
-        sender.install_key([0x44; 32]).expect("test key installation");
-        receiver.install_key([0x44; 32]).expect("test key installation");
+        sender
+            .install_key([0x44; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x44; 32])
+            .expect("test key installation");
 
         // Seal under old key.
         let sealed_old = sender.seal(b"first", 0x10).unwrap();
 
         // Rekey on receiver only (simulating a rotation where sealed_old is
         // already in flight when the new key lands).
-        receiver.install_key([0x55; 32]).expect("test key installation");
+        receiver
+            .install_key([0x55; 32])
+            .expect("test key installation");
 
         // Old envelope still opens during the grace period.
         let opened = receiver.open(&sealed_old).unwrap();
@@ -1408,8 +1424,12 @@ mod tests {
     fn replay_rejected() {
         let mut sender = Session::with_source_id([3; 8], 0xCC);
         let mut receiver = Session::with_source_id([3; 8], 0xCC);
-        sender.install_key([0x66; 32]).expect("test key installation");
-        receiver.install_key([0x66; 32]).expect("test key installation");
+        sender
+            .install_key([0x66; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x66; 32])
+            .expect("test key installation");
 
         let sealed = sender.seal(b"once", 0x10).unwrap();
         assert!(receiver.open(&sealed).is_ok());
@@ -1420,8 +1440,12 @@ mod tests {
     fn wrong_key_fails() {
         let mut sender = Session::with_source_id([4; 8], 0xDD);
         let mut receiver = Session::with_source_id([4; 8], 0xDD);
-        sender.install_key([0x77; 32]).expect("test key installation");
-        receiver.install_key([0x88; 32]).expect("test key installation");
+        sender
+            .install_key([0x77; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x88; 32])
+            .expect("test key installation");
 
         let sealed = sender.seal(b"secret", 0x10).unwrap();
         assert!(matches!(receiver.open(&sealed), Err(WireError::OpenFailed)));
@@ -1431,8 +1455,12 @@ mod tests {
     fn independent_payload_types_do_not_collide() {
         let mut sender = Session::with_source_id([5; 8], 0xEE);
         let mut receiver = Session::with_source_id([5; 8], 0xEE);
-        sender.install_key([0x99; 32]).expect("test key installation");
-        receiver.install_key([0x99; 32]).expect("test key installation");
+        sender
+            .install_key([0x99; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0x99; 32])
+            .expect("test key installation");
 
         // Same sequence on two different payload types: both accepted.
         let a = sender.seal(b"frame-0", 0x10).unwrap();
@@ -1446,13 +1474,19 @@ mod tests {
         let mut sender = Session::with_source_id([6; 8], 0xFF);
         let mut receiver =
             Session::with_source_id([6; 8], 0xFF).with_rekey_grace(Duration::from_millis(1));
-        sender.install_key([0xAA; 32]).expect("test key installation");
-        receiver.install_key([0xAA; 32]).expect("test key installation");
+        sender
+            .install_key([0xAA; 32])
+            .expect("test key installation");
+        receiver
+            .install_key([0xAA; 32])
+            .expect("test key installation");
 
         let sealed_old = sender.seal(b"old", 0x10).unwrap();
 
         // Rekey receiver with ~1ms grace.
-        receiver.install_key([0xBB; 32]).expect("test key installation");
+        receiver
+            .install_key([0xBB; 32])
+            .expect("test key installation");
         std::thread::sleep(Duration::from_millis(5));
         receiver.tick();
 
