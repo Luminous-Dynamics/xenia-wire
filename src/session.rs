@@ -1151,6 +1151,37 @@ mod tests {
         assert!(session.has_key());
         assert_eq!(session.current_key_epoch, u32::MAX);
         assert_eq!(session.nonce_counter(), 7);
+        assert!(
+            session
+                .session_key
+                .as_ref()
+                .is_some_and(|active| *active.base_key == [0x11; 32]),
+            "generation exhaustion must leave the active base key unchanged"
+        );
+    }
+
+    #[test]
+    fn duplicate_active_key_after_rekey_preserves_generation_and_nonce() {
+        let mut sender = Session::new();
+        let first_key = [0x11; 32];
+        let active_key = [0x22; 32];
+        sender.install_key(first_key).expect("initial key");
+        sender.install_key(active_key).expect("first rekey");
+
+        let first = sender.seal(b"first", 0x10).expect("seal at generation 1");
+        assert_eq!(u32::from_le_bytes(first[8..12].try_into().unwrap()), 0);
+        assert_eq!(sender.nonce_counter(), 1);
+        assert_eq!(sender.current_key_epoch, 1);
+
+        sender
+            .install_key(active_key)
+            .expect("duplicate active key install");
+        assert_eq!(sender.nonce_counter(), 1);
+        assert_eq!(sender.current_key_epoch, 1);
+        assert_eq!(sender.prev_keys.len(), 1);
+
+        let second = sender.seal(b"second", 0x10).expect("second seal");
+        assert_eq!(u32::from_le_bytes(second[8..12].try_into().unwrap()), 1);
     }
 
     #[test]
