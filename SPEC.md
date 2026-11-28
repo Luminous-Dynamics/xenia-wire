@@ -476,24 +476,40 @@ Subsequent distinct calls to `install_key(new_key)` perform a rekey:
 
 During the grace window, the receiver tries the current generation's
 effective key first; if that fails, it tries each retained previous base
-key with the generation attached to that entry. This lets in-flight old
-envelopes continue opening without allowing an expired historical base key
-to recreate its former effective AEAD key when reinstalled later. Both
-peers must advance generations through the same authenticated rekey sequence;
-a generation mismatch fails authentication rather than silently falling back
-to the raw base key.
+key with the generation attached to that entry. The reference implementation
+retains at most `MAX_PREVIOUS_KEY_EPOCHS = 1024` superseded generations.
+This limit is intentionally well above the expected 30–50 previous generations
+under the reference rekey cadence and default 5-second grace.
+
+A new rekey MUST NOT silently evict a still-valid previous key to make room.
+If the live previous-key set is at capacity, `preflight_install_key()` and
+`install_key()` return `PreviousKeyCapacityExceeded` without changing
+the active key, nonce counter, or retained history. The caller MUST terminate
+the session and establish a fresh authenticated session (or configure a
+lower rekey rate / shorter grace before the session begins). An implementation
+MAY choose a different documented capacity, but it MUST remain bounded and
+MUST fail closed rather than evict a key before its grace expires.
+
+This lets in-flight old envelopes continue opening without allowing an
+expired historical base key to recreate its former effective AEAD key when
+reinstalled later. Both peers must advance generations through the same
+authenticated rekey sequence; a generation mismatch fails authentication
+rather than silently falling back to the raw base key.
 
 ### 6.3 Previous-key expiry
 
-After the grace period elapses, the previous key MUST be discarded
-from receiver-side state. A receiver that retains the previous key
-indefinitely reopens the window for cross-rekey replay and defeats
-the forward-secrecy property that rekey provides.
+After the grace period elapses, the previous key MUST no longer be accepted
+for envelope authentication or consent-fingerprint verification. A receiver
+that retains the previous key indefinitely reopens the window for cross-rekey
+replay and defeats the forward-secrecy property that rekey provides.
 
-The Rust reference exposes a `Session::tick()` method that the
-caller invokes periodically to expire the previous key. An
-implementation MAY instead expire inline on each open call —
-either is acceptable as long as the expiry deadline is respected.
+The Rust reference exposes `Session::tick()` for periodic housekeeping and
+also invokes it lazily at the start of `seal()`, `open()`, successful
+`install_key()`, and `observe_consent()`. The read-only consent verification
+helpers additionally check each previous key's expiry timestamp before
+accepting a fingerprint, without changing session state. An implementation
+MAY use periodic or inline expiry, but all key-use and fingerprint-verification
+paths MUST respect the exact configured expiry deadline.
 
 ### 6.4 Nonce counter reset
 
@@ -656,9 +672,8 @@ handshake is undefined.
 
 ## 9. Error taxonomy
 
-The Rust reference exposes a `WireError` enum with four variants.
-An interoperable implementation SHOULD map its own errors onto
-this taxonomy.
+The Rust reference exposes a `WireError` enum. An interoperable
+implementation SHOULD map its own errors onto this taxonomy.
 
 | Variant | Meaning | Caller response |
 |---------|---------|-----------------|
@@ -667,6 +682,8 @@ this taxonomy.
 | `SealFailed` | The underlying AEAD implementation rejected the seal inputs. Should not occur with a valid 32-byte key. | Treat as a bug; investigate. |
 | `OpenFailed` | AEAD verification failed (wrong key, tampered ciphertext, truncated envelope, or the replay window rejected a valid-ciphertext duplicate). | **Drop the envelope and keep the session alive.** Do NOT distinguish sub-cases in production — finer diagnosis leaks timing or structure to an attacker. |
 | `SequenceExhausted` | Sender's nonce counter has reached `2^32`. The next seal would cause catastrophic nonce reuse. | **Rekey before sealing again.** Install a new session key (which resets the counter to `0`); any envelopes still in flight under the old key continue to open during the grace period (§6.2). Failing here is a programming error: the caller disabled or failed to trigger rekey on the configured cadence. |
+| `KeyEpochExhausted` | Internal rekey generation would wrap. | Terminate this session and establish a fresh authenticated session; never wrap or reuse a generation. |
+| `PreviousKeyCapacityExceeded` | 1024 still-valid previous traffic-key generations are retained. | Terminate this session and establish a fresh authenticated session. Never evict a still-valid grace key just to complete another rekey. |
 
 ### 9.1 Important: don't leak sub-case distinctions
 
@@ -1396,7 +1413,7 @@ from a non-Rust implementation.
 | **draft-03** | 2026-04-18 | `0.2.0-alpha.1` | **Breaking wire change at the signed-consent-body layer.** Closes the remaining two open-issue items. (i) Mandatory 32-byte `session_fingerprint` field on `ConsentRequestCore`, `ConsentResponseCore`, and `ConsentRevocationCore` (§12.3.1). Derived locally via HKDF-SHA-256 with `salt = "xenia-session-fingerprint-v1"`, `ikm = session_key`, `info = source_id \|\| epoch \|\| request_id_be`. Closes the "loose session binding" gap from draft-02r1 — a signed consent body now binds cryptographically to one session AND one `request_id`. (ii) Normative consent state-machine transition table (§12.6.1) covering all (state, event, request_id) combinations, with three defined protocol violations surfaced as `ConsentViolation::{RevocationBeforeApproval, ContradictoryResponse, StaleResponseForUnknownRequest}` carried by a new `WireError::ConsentProtocolViolation`. (iii) §12.6.2 UI guidance for "change of mind" flows: use `ConsentRevocation`, not a contradictory `ConsentResponse`. The envelope layout (§1–§11) is unchanged; draft-03 consent messages cannot be verified by pre-draft-03 peers because the canonical signed bytes differ. |
 | draft-03 (hardening) | 2026-04-18 | `0.2.0-alpha.2` | No wire or API change; two receiver-side additions landed in the crate without spec-surface changes: rekey-aware fingerprint verify probing both current and previous keys during grace window; cargo-fuzz target for `observe_consent`; violation-event-sequence test vectors 10/11/12. |
 | draft-03 (hardening) | 2026-04-18 | `0.2.0-alpha.3` | No wire or API change; SPEC §12.3.1 tightened: dual fingerprint derivation during rekey grace is now a MUST (closes a timing distinguisher — one HKDF on match vs two on mismatch leaks which epoch signed); §12.3.1 gained a "design-evolution" note on the current-key vs initial-key choice; §12.6 `LegacyBypass` documented bluntly as intentional compatibility mode; Appendix A vectors 07/08 relabeled draft-03 (stale caption). |
-| **draft-04** | 2026-11-28 | `0.2.0-alpha.10` | **Breaking rekey key-schedule change.** Generation zero preserves the installed base key; every later generation derives a BLAKE3 context-separated effective AEAD key from the base key and checked generation. Reinstalling a historical base key cannot recreate its former traffic key. Consent fingerprints derive from the effective generation-specific key. Envelope and nonce layouts are unchanged, but post-rekey ciphertext is not interoperable with draft-03; both peers must upgrade together. Adds `KeyEpochExhausted` fail-closed behavior and historical K1 → K2 → K1 regression coverage. |
+| **draft-04** | 2026-11-28 | `0.2.0-alpha.10` | **Breaking rekey key-schedule change.** Generation zero preserves the installed base key; every later generation derives a BLAKE3 context-separated effective AEAD key from the base key and checked generation. Reinstalling a historical base key cannot recreate its former traffic key. Consent fingerprints derive from the effective generation-specific key. Envelope and nonce layouts are unchanged, but post-rekey ciphertext is not interoperable with draft-03; both peers must upgrade together. Adds `KeyEpochExhausted`, bounded previous-key history with `PreviousKeyCapacityExceeded`, lazy grace expiry at seal/open/consent boundaries, and K1 → K2 → K1 / expiry regression coverage. |
 
 ---
 
