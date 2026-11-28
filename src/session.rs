@@ -59,9 +59,9 @@ pub const DEFAULT_REKEY_GRACE: Duration = Duration::from_secs(5);
 
 /// Key material for one authenticated rekey generation.
 ///
-/// The base key remains the input to the consent/session fingerprint schedule.
-/// The cached AEAD key is derived once at installation and is used by seal/open
-/// for the lifetime of this generation.
+/// The base key is retained to recognize duplicate active-key installation.
+/// The cached AEAD key is derived once and is used by seal/open and consent
+/// session-fingerprint derivation for the lifetime of this generation.
 struct SessionKey {
     base_key: Zeroizing<[u8; 32]>,
     aead_key: Zeroizing<[u8; 32]>,
@@ -348,7 +348,7 @@ impl Session {
     /// ```
     ///
     /// Both peers derive the same fingerprint from their own copy of
-    /// the session key. Each peer embeds the derived fingerprint in
+    /// the effective AEAD traffic key. Each peer embeds the derived fingerprint in
     /// every signed consent message body; receivers re-derive locally
     /// and compare. A signed consent message whose fingerprint does
     /// not match the receiver's derivation has been replayed from a
@@ -357,7 +357,7 @@ impl Session {
     /// Returns [`WireError::NoSessionKey`] if no key is installed.
     /// Callers SHOULD derive the fingerprint immediately before
     /// signing / verifying and not cache it across rekeys — the
-    /// fingerprint changes with the session key.
+    /// fingerprint changes with the effective traffic-key generation.
     ///
     /// On the verify side, prefer the convenience helpers
     /// [`Self::verify_consent_request`] / `_response` / `_revocation`
@@ -395,12 +395,12 @@ impl Session {
         out
     }
 
-    /// Probe the current and (if present) previous session keys for
-    /// a fingerprint match against `claimed` (SPEC draft-03 §12.3.1
-    /// rekey interaction).
+    /// Probe the current and all retained previous-generation effective
+    /// traffic keys for a fingerprint match against `claimed` (SPEC
+    /// draft-03 §12.3.1 rekey interaction).
     ///
-    /// When the previous session key is present (i.e. we are within
-    /// the rekey grace window), this function derives fingerprints
+    /// When previous-generation keys are present (i.e. we are within
+    /// one or more rekey grace windows), this function derives fingerprints
     /// from BOTH keys unconditionally and combines the constant-
     /// time compares with a non-short-circuiting bitwise OR (`|`
     /// on `bool`, not `||`). This removes the timing distinguisher
@@ -410,10 +410,9 @@ impl Session {
     /// counterparty signed the consent under, which is sensitive
     /// metadata about session state near rekey.
     ///
-    /// The extra HKDF-SHA-256 call is cheap (~microseconds on
-    /// commodity hardware) and only incurred while `prev_session_key`
-    /// is Some — i.e. during the grace window. Outside the grace
-    /// window there is only one key and only one derivation.
+    /// The extra HKDF-SHA-256 calls are cheap and only incurred while
+    /// one or more previous generations remain within their grace windows.
+    /// Outside grace there is only one effective key and one derivation.
     ///
     /// Returns `true` iff either derivation matches. Returns `false`
     /// if no key is installed.
