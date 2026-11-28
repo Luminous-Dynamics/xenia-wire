@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Derive effective AEAD traffic keys per rekey generation.** The generation-zero key remains byte-identical for existing initial-session vectors. Every later key installation derives a generation-specific ChaCha20-Poly1305 key from the installed base key and checked internal generation, preventing historical base-key reactivation from recreating an earlier `(key, nonce)` pair within one live Session history.
 - Consent/session fingerprints now bind to the effective generation-specific traffic key, preventing historical fingerprint resurrection after K1 → K2 → K1.
-- Rekey generation exhaustion returns `WireError::KeyEpochExhausted` without mutating the active key or nonce counter.
+- Rekey generation exhaustion returns `WireError::KeyEpochExhausted` without mutating the active key or nonce counter. A read-only `preflight_install_key` API lets multi-lane owners validate all lane generations before committing any lane.
 
 ### Changed
 
