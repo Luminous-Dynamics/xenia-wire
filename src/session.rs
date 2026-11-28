@@ -822,6 +822,11 @@ impl Session {
     pub fn seal(&mut self, plaintext: &[u8], payload_type: u8) -> Result<Vec<u8>, WireError> {
         use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::Aead};
 
+        // Previous-key grace is enforced at the primitive boundary rather
+        // than relying on every caller to remember an explicit housekeeping
+        // tick. This also bounds retained historical-key state on idle sends.
+        self.tick();
+
         // Consent gate — only when the consent feature is compiled in.
         // Applies only to the reference application payload types (FRAME,
         // INPUT, FRAME_LZ4); consent-ceremony payloads (0x20..=0x22) and
@@ -894,6 +899,10 @@ impl Session {
     /// plaintext to the correct deserializer.
     pub fn open(&mut self, envelope: &[u8]) -> Result<Vec<u8>, WireError> {
         use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::Aead};
+
+        // Never attempt authentication using a superseded key after its
+        // configured grace has elapsed, even for direct Wire API callers.
+        self.tick();
 
         if envelope.len() < 12 + 16 {
             return Err(WireError::OpenFailed);
@@ -1467,6 +1476,53 @@ mod tests {
         let b = sender.seal(b"input-0", 0x11).unwrap();
         assert!(receiver.open(&a).is_ok());
         assert!(receiver.open(&b).is_ok());
+    }
+
+    #[test]
+    fn open_lazily_expires_prev_key_after_grace_without_explicit_tick() {
+        let mut sender = Session::with_source_id([7; 8], 0x12);
+        let mut receiver =
+            Session::with_source_id([7; 8], 0x12).with_rekey_grace(Duration::from_millis(10));
+        sender
+            .install_key([0xA1; 32])
+            .expect("initial sender key");
+        receiver
+            .install_key([0xA1; 32])
+            .expect("initial receiver key");
+
+        let sealed_old = sender.seal(b"old-generation", 0x10).unwrap();
+        receiver
+            .install_key([0xB2; 32])
+            .expect("receiver rekey");
+        assert_eq!(receiver.prev_keys.len(), 1);
+
+        std::thread::sleep(Duration::from_millis(30));
+
+        // No explicit receiver.tick(): open() must expire the old key before
+        // attempting AEAD verification, rather than accepting stale traffic.
+        assert!(receiver.open(&sealed_old).is_err());
+        assert!(receiver.prev_keys.is_empty());
+    }
+
+    #[test]
+    fn seal_lazily_reaps_expired_previous_keys() {
+        let mut session =
+            Session::with_source_id([8; 8], 0x13).with_rekey_grace(Duration::from_millis(10));
+        session
+            .install_key([0xC3; 32])
+            .expect("initial key");
+        session
+            .install_key([0xD4; 32])
+            .expect("rekey");
+        assert_eq!(session.prev_keys.len(), 1);
+
+        std::thread::sleep(Duration::from_millis(30));
+        session.seal(b"current-generation", 0x10).unwrap();
+
+        assert!(
+            session.prev_keys.is_empty(),
+            "seal() must reap expired previous keys even without an explicit tick"
+        );
     }
 
     #[test]
