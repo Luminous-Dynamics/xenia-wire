@@ -421,7 +421,9 @@ fn historical_base_key_reactivation_changes_consent_session_fingerprint() {
 
     session.install_key(key_two).expect("K2");
     session.tick();
-    session.install_key(key_one).expect("historical K1 reactivation");
+    session
+        .install_key(key_one)
+        .expect("historical K1 reactivation");
     let generation_two = session
         .session_fingerprint(7)
         .expect("generation-two fingerprint");
@@ -446,8 +448,12 @@ fn verify_probes_prev_key_during_rekey_grace() {
         .with_source_id([0x88; 8], 0x01)
         .require_consent(true)
         .build();
-    sender.install_key(original_key).expect("test key installation");
-    receiver.install_key(original_key).expect("test key installation");
+    sender
+        .install_key(original_key)
+        .expect("test key installation");
+    receiver
+        .install_key(original_key)
+        .expect("test key installation");
     // Sender signs a ConsentRequest under the original key.
     let tech_sk = new_signing_key();
     let request = make_request(&sender, &tech_sk, REQUEST_ID);
@@ -457,7 +463,9 @@ fn verify_probes_prev_key_during_rekey_grace() {
     // Receiver rekeys BEFORE observing the request (in-flight seal).
     // Now receiver's current_key is different from the key that
     // derived the fingerprint in `request`.
-    receiver.install_key([0x99; 32]).expect("test key installation");
+    receiver
+        .install_key([0x99; 32])
+        .expect("test key installation");
 
     // Without the prev-key probe, this would fail. With it, verify
     // still succeeds because prev_session_key still has the original.
@@ -473,8 +481,12 @@ fn verify_probes_prev_key_during_rekey_grace() {
         .require_consent(true)
         .with_rekey_grace(std::time::Duration::from_millis(1))
         .build();
-    receiver2.install_key(original_key).expect("test key installation");
-    receiver2.install_key([0x99; 32]).expect("test key installation");
+    receiver2
+        .install_key(original_key)
+        .expect("test key installation");
+    receiver2
+        .install_key([0x99; 32])
+        .expect("test key installation");
     std::thread::sleep(std::time::Duration::from_millis(5));
     receiver2.tick();
     assert!(
@@ -493,13 +505,17 @@ fn session_fingerprint_mismatch_fails_verify() {
         .with_source_id([0x00; 8], 0x01)
         .require_consent(true)
         .build();
-    session_a.install_key([0xCC; 32]).expect("test key installation");
+    session_a
+        .install_key([0xCC; 32])
+        .expect("test key installation");
 
     let mut session_b = Session::builder()
         .with_source_id([0xFF; 8], 0x02) // different source_id/epoch
         .require_consent(true)
         .build();
-    session_b.install_key([0xCC; 32]).expect("test key installation");
+    session_b
+        .install_key([0xCC; 32])
+        .expect("test key installation");
 
     let sk = new_signing_key();
     let request = make_request(&session_a, &sk, REQUEST_ID);
