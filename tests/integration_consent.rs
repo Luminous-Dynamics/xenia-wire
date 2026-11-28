@@ -405,6 +405,30 @@ fn higher_request_id_after_terminal_starts_fresh_ceremony() {
 }
 
 #[test]
+fn historical_base_key_reactivation_changes_consent_session_fingerprint() {
+    let key_one = [0x44; 32];
+    let key_two = [0x55; 32];
+    let mut session = Session::with_source_id([0x91; 8], 0xA4)
+        .with_rekey_grace(std::time::Duration::ZERO)
+        .require_consent(true)
+        .build();
+
+    session.install_key(key_one).expect("initial K1");
+    let generation_zero = session
+        .session_fingerprint(7)
+        .expect("generation-zero fingerprint");
+
+    session.install_key(key_two).expect("K2");
+    session.tick();
+    session.install_key(key_one).expect("historical K1 reactivation");
+    let generation_two = session
+        .session_fingerprint(7)
+        .expect("generation-two fingerprint");
+
+    assert_ne!(generation_zero, generation_two);
+}
+
+#[test]
 fn verify_probes_prev_key_during_rekey_grace() {
     // A consent message signed under the OLD key must still verify
     // on the receiver during the rekey grace window, even though the
