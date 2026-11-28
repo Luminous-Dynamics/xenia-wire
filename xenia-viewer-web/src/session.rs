@@ -263,10 +263,18 @@ impl WasmLaneSession {
         audio: &[u8],
         telemetry: &[u8],
     ) -> Result<(), JsError> {
-        self.control.install_key(to_key(control)?);
-        self.video.install_key(to_key(video)?);
-        self.audio.install_key(to_key(audio)?);
-        self.telemetry.install_key(to_key(telemetry)?);
+        self.control
+            .install_key(to_key(control)?)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        self.video
+            .install_key(to_key(video)?)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        self.audio
+            .install_key(to_key(audio)?)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        self.telemetry
+            .install_key(to_key(telemetry)?)
+            .map_err(|error| JsError::new(&error.to_string()))?;
         Ok(())
     }
 }
@@ -780,10 +788,22 @@ impl WasmRekeyState {
         // `session.install_rekey_keys(&keys)` runs before
         // `session.seal_control_frame(&ack)` in both `main.rs`'s
         // CLI-mode and GUI-mode receive loops).
-        lane_session.control.install_key(new_control);
-        lane_session.video.install_key(new_video);
-        lane_session.audio.install_key(new_audio);
-        lane_session.telemetry.install_key(new_telemetry);
+        lane_session
+            .control
+            .install_key(new_control)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        lane_session
+            .video
+            .install_key(new_video)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        lane_session
+            .audio
+            .install_key(new_audio)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        lane_session
+            .telemetry
+            .install_key(new_telemetry)
+            .map_err(|error| JsError::new(&error.to_string()))?;
 
         // Every sealed frame's wire-level payload is bincode(RawFrame),
         // and RawFrame.pixels is in turn bincode(the specific payload
