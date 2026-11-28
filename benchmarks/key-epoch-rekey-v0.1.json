@@ -58,7 +58,9 @@
       "old-generation in-flight ciphertext still opens during that generation's configured grace window",
       "previous-generation ciphertext replay remains rejected by its own replay window",
       "generation overflow returns KeyEpochExhausted without mutating the active key or nonce counter",
-      "all key material and cached derived traffic keys are zeroized on drop/expiry"
+      "all key material and cached derived traffic keys are zeroized on drop/expiry",
+      "duplicate active base-key installation remains a true no-op even when the generation counter is exhausted",
+      "multi-lane callers preflight all four lane generations before mutating any lane"
     ],
     "negative_controls": [
       "historical-key reactivation using the raw base key (unsafe mutant)",
@@ -66,7 +68,9 @@
       "deriving on one peer but not the other",
       "using current generation for a previous-key grace open",
       "clearing previous generation state before grace expiry",
-      "reinstalling current base key and resetting nonce/replay state"
+      "reinstalling current base key and resetting nonce/replay state",
+      "partial lane installation where a later lane is already at u32::MAX",
+      "duplicate active-key installation at u32::MAX incorrectly advances generation"
     ]
   },
   "targets": {
@@ -83,5 +87,28 @@
   "related": [
     "xenia-wire#75",
     "xenia-wire#121"
+  ],
+  "additional_scenarios": [
+    {
+      "id": "XW-KEY-EPOCH-011",
+      "name": "duplicate-current-base-key-at-generation-exhaustion",
+      "expected": "NoOpWithoutGenerationAdvance",
+      "assert": [
+        "install_returns_ok",
+        "generation_unchanged",
+        "nonce_counter_unchanged",
+        "no_previous_key_added"
+      ]
+    },
+    {
+      "id": "XW-KEY-EPOCH-012",
+      "name": "multi-lane-preflight-finds-generation-exhaustion",
+      "expected": "NoLaneMutated",
+      "assert": [
+        "preflight_all_lanes_before_install",
+        "if_any_lane_exhausted_no_key_install_occurs",
+        "all_lane_generations_unchanged"
+      ]
+    }
   ]
 }
