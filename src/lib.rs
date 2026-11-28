@@ -119,7 +119,7 @@ pub use payload_types::{
 pub use replay_window::{DEFAULT_WINDOW_BITS, MAX_WINDOW_BITS, ReplayWindow, WINDOW_BITS};
 #[cfg(all(feature = "consent", feature = "bench-internals"))]
 pub use session::ct_eq_32_for_bench;
-pub use session::{DEFAULT_REKEY_GRACE, Session, SessionBuilder};
+pub use session::{DEFAULT_REKEY_GRACE, MAX_PREVIOUS_KEY_EPOCHS, Session, SessionBuilder};
 
 pub use frame::Sealable;
 pub use wire::{envelope_payload_type, open, seal};
