@@ -77,7 +77,7 @@ impl WasmSession {
             .map_err(|_| JsError::new("xenia: key must be exactly 32 bytes"))?;
         self.inner
             .install_key(arr)
-            .map_err(|error| JsError::new(&error.to_string()))?; 
+            .map_err(|error| JsError::new(&error.to_string()))?;
         Ok(())
     }
 
