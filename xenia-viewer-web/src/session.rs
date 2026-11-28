@@ -263,17 +263,36 @@ impl WasmLaneSession {
         audio: &[u8],
         telemetry: &[u8],
     ) -> Result<(), JsError> {
+        let control_key = to_key(control)?;
+        let video_key = to_key(video)?;
+        let audio_key = to_key(audio)?;
+        let telemetry_key = to_key(telemetry)?;
+
+        // Preflight all lane generations before mutating any session.
         self.control
-            .install_key(to_key(control)?)
+            .preflight_install_key(&control_key)
             .map_err(|error| JsError::new(&error.to_string()))?;
         self.video
-            .install_key(to_key(video)?)
+            .preflight_install_key(&video_key)
             .map_err(|error| JsError::new(&error.to_string()))?;
         self.audio
-            .install_key(to_key(audio)?)
+            .preflight_install_key(&audio_key)
             .map_err(|error| JsError::new(&error.to_string()))?;
         self.telemetry
-            .install_key(to_key(telemetry)?)
+            .preflight_install_key(&telemetry_key)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+
+        self.control
+            .install_key(control_key)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        self.video
+            .install_key(video_key)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        self.audio
+            .install_key(audio_key)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        self.telemetry
+            .install_key(telemetry_key)
             .map_err(|error| JsError::new(&error.to_string()))?;
         Ok(())
     }
@@ -788,6 +807,24 @@ impl WasmRekeyState {
         // `session.install_rekey_keys(&keys)` runs before
         // `session.seal_control_frame(&ack)` in both `main.rs`'s
         // CLI-mode and GUI-mode receive loops).
+        // Reject generation exhaustion on any lane before advancing any lane.
+        lane_session
+            .control
+            .preflight_install_key(&new_control)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        lane_session
+            .video
+            .preflight_install_key(&new_video)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        lane_session
+            .audio
+            .preflight_install_key(&new_audio)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+        lane_session
+            .telemetry
+            .preflight_install_key(&new_telemetry)
+            .map_err(|error| JsError::new(&error.to_string()))?;
+
         lane_session
             .control
             .install_key(new_control)
