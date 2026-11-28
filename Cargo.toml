@@ -46,7 +46,6 @@ handshake = [
     "dep:sha2",
     "dep:ml-kem",
     "dep:ml-dsa",
-    "dep:blake3",
 ]
 # Re-exposes normally-private constant-time primitives (see
 # `session::ct_eq_32_for_bench`) so `examples/ctbench_fingerprint.rs` can
@@ -66,7 +65,7 @@ bench-internals = []
 # `derive_operator_rekey_key` (the one function needing
 # `handshake::derive_labeled_session_key`) is gated accordingly. See
 # `src/operator_rekey.rs`.
-operator-rekey = ["dep:blake3"]
+operator-rekey = []
 
 [dependencies]
 chacha20poly1305 = "0.10"
@@ -85,7 +84,7 @@ sha2 = { version = "0.10", default-features = false, optional = true }
 # one ML-KEM/ML-DSA tree and produce byte-identical encodings/transcripts.
 ml-kem = { version = "=0.3.0-rc.2", default-features = false, features = ["zeroize", "getrandom"], optional = true }
 ml-dsa = { version = "=0.1.1", features = ["zeroize"], optional = true }
-blake3 = { version = "1.5", optional = true }
+blake3 = "1.5" # Always-on epoch-separated AEAD traffic-key derivation.
 
 # wasm32 needs web-time for `Instant` (the std one panics on wasm32-unknown-unknown)
 # and getrandom's "js" feature to source entropy from crypto.getRandomValues.
