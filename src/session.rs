@@ -57,8 +57,9 @@ pub const DEFAULT_REKEY_GRACE: Duration = Duration::from_secs(5);
 
 /// A superseded session key still within its rekey-grace window.
 ///
-/// Tracked as a list rather than a single slot (see `prev_keys`'s
-/// doc comment for why a single slot is unsound under rapid rekeying).
+/// `epoch` is also the generation used to derive the effective AEAD key.
+/// A previous copy of the same base key therefore remains cryptographically
+/// distinct from a later reinstallation of that base key.
 struct PrevKey {
     key: Zeroizing<[u8; 32]>,
     /// The `current_key_epoch` this key held while it was current, so
@@ -114,15 +115,11 @@ pub struct Session {
     replay_window: ReplayWindow,
     /// How long the previous key remains valid after rekey.
     rekey_grace: Duration,
-    /// Epoch of the current session key (SPEC draft-02r1 §5.3).
-    /// Increments (wrapping) on each `install_key`. Purely internal;
-    /// not transmitted on the wire. Used to key per-epoch replay-window
-    /// state so a counter reset at rekey doesn't clash with lingering
-    /// high-water marks from the previous key. `u32` rather than the
-    /// original `u8` as defense in depth against wraparound-induced
-    /// replay-window collisions (see `prev_keys`'s doc comment
-    /// for the incident this fixes) — at any realistic rekey cadence
-    /// this effectively never wraps.
+    /// Monotonic key generation for this Session lifetime (SPEC §6.4).
+    ///
+    /// It scopes both the replay window and the derived AEAD traffic key.
+    /// It is not transmitted in the nonce. Rekey fails closed rather than
+    /// wrapping this generation and risking traffic-key reuse.
     current_key_epoch: u32,
     /// Consent ceremony state (draft-03 §12). Only enforced when the
     /// `consent` feature is compiled in.
@@ -142,6 +139,20 @@ pub struct Session {
     /// (SPEC draft-03 §12.6 / `ConsentViolation::ContradictoryResponse`).
     #[cfg(feature = "consent")]
     last_response_approved: Option<bool>,
+}
+
+/// Derive a generation-specific AEAD traffic key from the installed base key.
+///
+/// The internal key epoch is intentionally part of the key schedule rather
+/// than the wire nonce. Reinstalling an old base key in a later epoch therefore
+/// cannot recreate the same effective `(AEAD key, nonce)` pair. The context
+/// label is protocol-specific and versioned so this derivation cannot be
+/// confused with handshake, consent, or application key derivations.
+fn derive_epoch_aead_key(base_key: &[u8; 32], epoch: u32) -> Zeroizing<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new_derive_key("xenia-wire/session-aead-key-epoch/v1");
+    hasher.update(base_key);
+    hasher.update(&epoch.to_be_bytes());
+    Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
 impl Session {
@@ -185,40 +196,50 @@ impl Session {
         self
     }
 
-    /// Install a 32-byte session key.
+    /// Install a 32-byte session base key.
     ///
-    /// First call installs the initial key. Subsequent calls perform a
-    /// rekey: the previous key is moved to `prev_session_key` with a
-    /// grace-period expiry of the configured `rekey_grace`; the new key becomes
-    /// current; the nonce counter resets to zero.
+    /// The first call uses key generation 0. Each distinct subsequent key
+    /// installation advances the generation and derives a fresh effective
+    /// AEAD traffic key from `(base key, generation)`. Reinstalling the
+    /// currently active base key is a no-op; reinstalling a historical base
+    /// key is a new generation and therefore cannot recreate its old AEAD key.
     ///
-    /// The replay window is NOT cleared on rekey, but it IS scoped by
-    /// key epoch (SPEC §5.3 / draft-02r1) — the incoming new-key
-    /// stream starts a fresh per-epoch window rather than fighting
-    /// the old key's high-water mark. When the previous key expires
-    /// in [`Self::tick`], its per-epoch replay state is dropped.
-    pub fn install_key(&mut self, key: [u8; 32]) {
-        // Reinstalling the current key is not a rekey. Resetting the sender
-        // nonce counter under the same AEAD key can repeat a (key, nonce)
-        // pair, and advancing the internal epoch would also create a fresh
-        // replay window for ciphertext that is still valid under that key.
+    /// Superseded base keys remain available for the configured grace period.
+    /// Their own generation is retained so in-flight old-key envelopes can
+    /// still open using the exact old derived traffic key.
+    ///
+    /// Returns `KeyEpochExhausted` without mutating session state rather than
+    /// wrapping the generation and risking traffic-key reuse.
+    pub fn install_key(&mut self, key: [u8; 32]) -> Result<(), WireError> {
+        // Reinstalling the active key is not a rekey and must not reset either
+        // the nonce counter or the replay window.
         if let Some(current_key) = self.session_key.as_ref()
             && ct_eq_32(current_key, &key)
         {
-            return;
+            return Ok(());
         }
 
-        if let Some(old_key) = self.session_key.take() {
+        if self.session_key.is_some() {
+            // Check exhaustion before moving the current key or changing state.
+            let next_epoch = self
+                .current_key_epoch
+                .checked_add(1)
+                .ok_or(WireError::KeyEpochExhausted)?;
+            let old_key = self
+                .session_key
+                .take()
+                .ok_or(WireError::NoSessionKey)?;
             self.prev_keys.push(PrevKey {
                 key: old_key,
                 epoch: self.current_key_epoch,
                 expires_at: Instant::now() + self.rekey_grace,
             });
-            self.current_key_epoch = self.current_key_epoch.wrapping_add(1);
+            self.current_key_epoch = next_epoch;
         }
         self.session_key = Some(Zeroizing::new(key));
         self.key_established_at = Some(Instant::now());
         self.nonce_counter = 0;
+        Ok(())
     }
 
     /// Return `true` if the session has a current key.
@@ -774,7 +795,7 @@ impl Session {
         }
 
         let key = self.session_key.as_ref().ok_or(WireError::NoSessionKey)?;
-        let key_bytes: [u8; 32] = **key;
+        let aead_key = derive_epoch_aead_key(&**key, self.current_key_epoch);
 
         // The nonce embeds only the low 32 bits of the counter. Once the
         // counter reaches 2^32, the next seal would wrap to sequence 0
@@ -794,7 +815,7 @@ impl Session {
         nonce_bytes[7] = self.epoch;
         nonce_bytes[8..12].copy_from_slice(&seq.to_le_bytes());
 
-        let cipher = ChaCha20Poly1305::new((&key_bytes).into());
+        let cipher = ChaCha20Poly1305::new((&*aead_key).into());
         let nonce = Nonce::from(nonce_bytes);
         let ciphertext = cipher
             .encrypt(&nonce, plaintext)
@@ -846,16 +867,16 @@ impl Session {
         }
         let mut plaintext_and_epoch = None;
         if let Some(key) = self.session_key.as_ref() {
-            let key_bytes: [u8; 32] = **key;
-            let cipher = ChaCha20Poly1305::new((&key_bytes).into());
+            let aead_key = derive_epoch_aead_key(&**key, self.current_key_epoch);
+            let cipher = ChaCha20Poly1305::new((&*aead_key).into());
             if let Ok(pt) = cipher.decrypt(nonce, ciphertext) {
                 plaintext_and_epoch = Some((pt, self.current_key_epoch));
             }
         }
         if plaintext_and_epoch.is_none() {
             for pk in self.prev_keys.iter().rev() {
-                let key_bytes: [u8; 32] = *pk.key;
-                let cipher = ChaCha20Poly1305::new((&key_bytes).into());
+                let aead_key = derive_epoch_aead_key(&*pk.key, pk.epoch);
+                let cipher = ChaCha20Poly1305::new((&*aead_key).into());
                 if let Ok(pt) = cipher.decrypt(nonce, ciphertext) {
                     plaintext_and_epoch = Some((pt, pk.epoch));
                     break;
@@ -1087,6 +1108,30 @@ mod tests {
     fn new_session_has_no_key() {
         let s = Session::new();
         assert!(!s.has_key());
+    }
+
+    #[test]
+    fn epoch_derived_traffic_key_changes_when_a_historical_base_key_returns() {
+        let base_key = [0x44; 32];
+        let first_generation = derive_epoch_aead_key(&base_key, 0);
+        let third_generation = derive_epoch_aead_key(&base_key, 2);
+        assert_ne!(*first_generation, *third_generation);
+    }
+
+    #[test]
+    fn rekey_generation_exhaustion_fails_without_mutating_the_active_key() {
+        let mut session = Session::new();
+        session.install_key([0x11; 32]).expect("initial key install");
+        session.current_key_epoch = u32::MAX;
+        session.nonce_counter = 7;
+
+        assert!(matches!(
+            session.install_key([0x22; 32]),
+            Err(WireError::KeyEpochExhausted)
+        ));
+        assert!(session.has_key());
+        assert_eq!(session.current_key_epoch, u32::MAX);
+        assert_eq!(session.nonce_counter(), 7);
     }
 
     #[test]
