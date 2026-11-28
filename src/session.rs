@@ -247,8 +247,14 @@ impl Session {
     /// Returns `KeyEpochExhausted` without mutating session state rather than
     /// wrapping the generation and risking traffic-key reuse.
     pub fn install_key(&mut self, key: [u8; 32]) -> Result<(), WireError> {
-        // Reinstalling the active key is not a rekey and must not reset either
-        // the nonce counter or the replay window.
+        // Preserve #121's active-key no-op before the general generation preflight.
+        if self
+            .session_key
+            .as_ref()
+            .is_some_and(|current| ct_eq_32(&current.base_key, &key))
+        {
+            return Ok(());
+        }
         self.preflight_install_key(&key)?;
 
         let next_epoch = if self.session_key.is_some() {
@@ -1169,6 +1175,26 @@ mod tests {
             .session_key
             .as_ref()
             .is_some_and(|active| *active.base_key == [0x11; 32]));
+    }
+
+    #[test]
+    fn duplicate_active_key_remains_noop_at_generation_exhaustion() {
+        let mut session = Session::new();
+        let active_key = [0x11; 32];
+        session.install_key(active_key).expect("initial key install");
+        session.current_key_epoch = u32::MAX;
+        session.nonce_counter = 9;
+
+        assert_eq!(
+            session.preflight_install_key(&active_key),
+            Ok(())
+        );
+        session
+            .install_key(active_key)
+            .expect("duplicate active key must remain a no-op");
+        assert_eq!(session.current_key_epoch, u32::MAX);
+        assert_eq!(session.nonce_counter(), 9);
+        assert!(session.prev_keys.is_empty());
     }
 
     #[test]
