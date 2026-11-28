@@ -10,8 +10,8 @@
 //!
 //! ## What this crate provides
 //!
-//! - **[`Session`]** — minimal AEAD session state: a current key, an
-//!   optional previous key with grace period for rekey, per-session
+//! - **[`Session`]** — minimal AEAD session state: a current key, a
+//!   bounded set of previous keys with per-generation grace periods for rekey, per-session
 //!   random `source_id` + `epoch`, monotonic nonce counter, and a
 //!   64-slot sliding replay window.
 //! - **[`ReplayWindow`]** — sliding-window replay protection keyed by
