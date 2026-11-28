@@ -1525,6 +1525,11 @@ mod tests {
         }
 
         assert_eq!(session.prev_keys.len(), MAX_PREVIOUS_KEY_EPOCHS);
+        let active_key_before = *session
+            .session_key
+            .as_ref()
+            .expect("active key remains installed")
+            .base_key;
         session.nonce_counter = 23;
         let mut next_key = [0u8; 32];
         next_key[..8].copy_from_slice(&((MAX_PREVIOUS_KEY_EPOCHS as u64) + 1).to_le_bytes());
@@ -1540,6 +1545,14 @@ mod tests {
         assert_eq!(session.prev_keys.len(), MAX_PREVIOUS_KEY_EPOCHS);
         assert_eq!(session.nonce_counter(), 23);
         assert_eq!(session.current_key_epoch, MAX_PREVIOUS_KEY_EPOCHS as u32);
+        assert_eq!(
+            *session
+                .session_key
+                .as_ref()
+                .expect("active key remains installed")
+                .base_key,
+            active_key_before
+        );
     }
 
     #[cfg(feature = "consent")]
