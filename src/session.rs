@@ -149,6 +149,12 @@ pub struct Session {
 /// label is protocol-specific and versioned so this derivation cannot be
 /// confused with handshake, consent, or application key derivations.
 fn derive_epoch_aead_key(base_key: &[u8; 32], epoch: u32) -> Zeroizing<[u8; 32]> {
+    // Generation zero is the handshake-established initial AEAD key. Keeping
+    // it byte-identical preserves the initial-key conformance vectors; every
+    // subsequent generation is a domain-separated derived traffic key.
+    if epoch == 0 {
+        return Zeroizing::new(*base_key);
+    }
     let mut hasher = blake3::Hasher::new_derive_key("xenia-wire/session-aead-key-epoch/v1");
     hasher.update(base_key);
     hasher.update(&epoch.to_be_bytes());
@@ -1115,6 +1121,7 @@ mod tests {
         let base_key = [0x44; 32];
         let first_generation = derive_epoch_aead_key(&base_key, 0);
         let third_generation = derive_epoch_aead_key(&base_key, 2);
+        assert_eq!(*first_generation, base_key);
         assert_ne!(*first_generation, *third_generation);
     }
 
