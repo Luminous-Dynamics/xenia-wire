@@ -49,6 +49,13 @@ pub enum WireError {
     #[error("xenia wire: rekey generation exhausted — establish a fresh session")]
     KeyEpochExhausted,
 
+    /// Too many still-valid previous traffic-key generations are retained.
+    /// The caller must stop this session and establish a fresh authenticated
+    /// session rather than silently evicting a key that may still authenticate
+    /// an in-flight envelope.
+    #[error("xenia wire: previous-key grace capacity exhausted — establish a fresh session")]
+    PreviousKeyCapacityExceeded,
+
     /// The 32-bit nonce sequence space is exhausted. The caller must
     /// rekey before sealing more envelopes; continuing would wrap the
     /// sequence counter and cause nonce reuse, which catastrophically
