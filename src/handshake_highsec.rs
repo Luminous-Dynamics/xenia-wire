@@ -63,7 +63,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
 use sha2::Sha256;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::handshake::{HandshakeError, SessionKeySchedule};
 
@@ -203,11 +203,13 @@ fn host_signature_transcript(
 }
 
 fn hkdf_derive(classical_nonce: &[u8], kem_shared_secret: &[u8]) -> [u8; 32] {
-    let mut ikm = Vec::with_capacity(classical_nonce.len() + kem_shared_secret.len());
+    // The KEM shared secret is key material. Keep the concatenated HKDF IKM
+    // in a zeroizing allocation so the temporary copy is wiped on every exit.
+    let mut ikm = Zeroizing::new(Vec::with_capacity(classical_nonce.len() + kem_shared_secret.len()));
     ikm.extend_from_slice(classical_nonce);
     ikm.extend_from_slice(kem_shared_secret);
 
-    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), &ikm);
+    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), ikm.as_slice());
     let mut okm = [0u8; 32];
     hk.expand(HKDF_INFO, &mut okm)
         .expect("HKDF-SHA256 32-byte expand cannot fail for 32-byte output");
