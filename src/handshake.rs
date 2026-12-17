@@ -51,7 +51,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
 use sha2::Sha256;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 // ─── Wire-compatible constants (must match xenia-handshake exactly) ───
 
@@ -204,11 +204,13 @@ fn host_signature_transcript(
 }
 
 fn hkdf_derive(classical_nonce: &[u8], kem_shared_secret: &[u8]) -> [u8; 32] {
-    let mut ikm = Vec::with_capacity(classical_nonce.len() + kem_shared_secret.len());
+    // The KEM shared secret is key material. Keep the concatenated HKDF IKM
+    // in a zeroizing allocation so the temporary copy is wiped on every exit.
+    let mut ikm = Zeroizing::new(Vec::with_capacity(classical_nonce.len() + kem_shared_secret.len()));
     ikm.extend_from_slice(classical_nonce);
     ikm.extend_from_slice(kem_shared_secret);
 
-    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), &ikm);
+    let hk = Hkdf::<Sha256>::new(Some(HKDF_SALT), ikm.as_slice());
     let mut okm = [0u8; 32];
     hk.expand(HKDF_INFO, &mut okm)
         .expect("HKDF-SHA256 32-byte expand cannot fail for 32-byte output");
@@ -298,6 +300,20 @@ fn verify_ml_dsa(
     verifying_key
         .verify(message, &sig)
         .map_err(|_| HandshakeError::MlDsaSignatureVerificationFailed)
+}
+
+fn verify_hybrid_signatures(
+    ed25519_pk: &VerifyingKey,
+    ed25519_signature: &[u8; 64],
+    ml_dsa_pk: &[u8; ML_DSA_65_PK_LEN],
+    ml_dsa_signature: &[u8; ML_DSA_65_SIG_LEN],
+    transcript: &[u8],
+) -> Result<(), HandshakeError> {
+    let ed25519_signature = Signature::from_bytes(ed25519_signature);
+    ed25519_pk
+        .verify(transcript, &ed25519_signature)
+        .map_err(|_| HandshakeError::SignatureVerificationFailed)?;
+    verify_ml_dsa(ml_dsa_pk, transcript, ml_dsa_signature)
 }
 
 /// Pending state carried between [`ViewerHandshake::begin`] and
@@ -560,17 +576,14 @@ impl ViewerHandshake {
             &state.viewer_signature,
             &state.viewer_ml_dsa_signature,
         );
-        let host_sig = Signature::from_bytes(&host_sig_bytes);
-        state
-            .host_verifying_key
-            .verify(&final_transcript, &host_sig)
-            .map_err(|_| HandshakeError::SignatureVerificationFailed)?;
         // Both Ed25519 and ML-DSA-65 must verify -- no classical-only fallback,
         // matching the native handshake driver.
-        verify_ml_dsa(
+        verify_hybrid_signatures(
+            &state.host_verifying_key,
+            &host_sig_bytes,
             &state.host_ml_dsa_pk,
-            &final_transcript,
             &host_ml_dsa_sig_bytes,
+            &final_transcript,
         )?;
 
         let transcript = HandshakeTranscriptV1 {
@@ -617,4 +630,72 @@ fn host_identity_fingerprint(ed25519_pk: &[u8; 32], ml_dsa_pk: &[u8]) -> [u8; 32
     hasher.update(ed25519_pk);
     hasher.update(ml_dsa_pk);
     *hasher.finalize().as_bytes()
+}
+ 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_transcript_authentication_requires_both_signatures() {
+        let ed25519_signing = SigningKey::generate(&mut OsRng);
+        let ml_dsa_signing = MlDsaSigningKey::<MlDsa65>::generate();
+        let transcript = b"xenia-wire hybrid handshake transcript fixture";
+
+        let ed25519_signature = ed25519_signing.sign(transcript).to_bytes();
+        let ml_dsa_pk: [u8; ML_DSA_65_PK_LEN] = ml_dsa_signing
+            .verifying_key()
+            .encode()
+            .as_slice()
+            .try_into()
+            .expect("ML-DSA-65 public key has the specified fixed size");
+        let ml_dsa_signature: [u8; ML_DSA_65_SIG_LEN] = {
+            let signature: MlDsaSignatureT<MlDsa65> = ml_dsa_signing.sign(transcript);
+            signature
+                .encode()
+                .as_slice()
+                .try_into()
+                .expect("ML-DSA-65 signature has the specified fixed size")
+        };
+        let ed25519_verifying = ed25519_signing.verifying_key();
+
+        assert!(verify_hybrid_signatures(
+            &ed25519_verifying,
+            &ed25519_signature,
+            &ml_dsa_pk,
+            &ml_dsa_signature,
+            transcript,
+        ).is_ok());
+
+        // A valid ML-DSA signature cannot rescue an invalid Ed25519 signature.
+        let mut bad_ed25519 = ed25519_signature;
+        bad_ed25519[0] ^= 0x01;
+        assert!(verify_hybrid_signatures(
+            &ed25519_verifying,
+            &bad_ed25519,
+            &ml_dsa_pk,
+            &ml_dsa_signature,
+            transcript,
+        ).is_err());
+
+        // A valid Ed25519 signature cannot rescue an invalid ML-DSA signature.
+        let mut bad_ml_dsa = ml_dsa_signature;
+        bad_ml_dsa[0] ^= 0x01;
+        assert!(verify_hybrid_signatures(
+            &ed25519_verifying,
+            &ed25519_signature,
+            &ml_dsa_pk,
+            &bad_ml_dsa,
+            transcript,
+        ).is_err());
+    }
+
+    #[test]
+    fn signature_contexts_are_domain_separated() {
+        let standard = signature_context_prefix();
+        assert!(standard.windows(b"xenia-handshake-signature-v1".len())
+            .any(|window| window == b"xenia-handshake-signature-v1"));
+        assert!(standard.windows(b"ed25519-rfc8032+ml-dsa-65-fips204".len())
+            .any(|window| window == b"ed25519-rfc8032+ml-dsa-65-fips204"));
+    }
 }
