@@ -207,7 +207,9 @@ fn tick_reclaims_old_epoch_replay_state_after_grace() {
     // Rekey.
     let new_key = [0xBB; 32];
     sender.install_key(new_key).expect("test key installation");
-    receiver.install_key(new_key).expect("test key installation");
+    receiver
+        .install_key(new_key)
+        .expect("test key installation");
     // Receiver still has both epoch=0 and epoch=1 replay state:
     // epoch=0 retains its pre-rekey history, epoch=1 starts empty
     // (the sample_frame(0) we're about to seal creates it).
