@@ -64,8 +64,7 @@ fn bench_steady_state(c: &mut Criterion) {
                 BenchmarkId::new("roundtrip", format!("gen{generation}_{size}B")),
                 |b| {
                     b.iter(|| {
-                        let sealed =
-                            seal_frame(black_box(&payload), &mut sender).expect("seal");
+                        let sealed = seal_frame(black_box(&payload), &mut sender).expect("seal");
                         let opened = open_frame(&sealed, &mut receiver).expect("open");
                         black_box(opened);
                     });
