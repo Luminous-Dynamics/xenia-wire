@@ -88,8 +88,8 @@ proptest! {
 fn paired_sessions(key: [u8; 32]) -> (Session, Session) {
     let mut sender = Session::with_source_id([0x99; 8], 0x11);
     let mut receiver = Session::with_source_id([0x99; 8], 0x11);
-    sender.install_key(key);
-    receiver.install_key(key);
+    sender.install_key(key).expect("test key installation");
+    receiver.install_key(key).expect("test key installation");
     (sender, receiver)
 }
 
@@ -145,8 +145,8 @@ proptest! {
         prop_assume!(k_sender != k_receiver);
         let mut sender = Session::with_source_id([0xAA; 8], 0x01);
         let mut receiver = Session::with_source_id([0xAA; 8], 0x01);
-        sender.install_key(k_sender);
-        receiver.install_key(k_receiver);
+        sender.install_key(k_sender).expect("test key installation");
+        receiver.install_key(k_receiver).expect("test key installation");
         let frame = Frame { frame_id: 0, timestamp_ms: 0, payload };
         let sealed = seal_frame(&frame, &mut sender).expect("seal");
         prop_assert!(matches!(

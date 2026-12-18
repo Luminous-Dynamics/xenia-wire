@@ -1,17 +1,19 @@
-# Xenia Wire Protocol — Specification draft-03
+# Xenia Wire Protocol — Specification draft-04
 
-> **Status**: draft-03 (2026-04-18). Corresponds to `xenia-wire
-> 0.2.0-alpha.1` on crates.io. **Breaking wire change** — the signed
-> canonical bodies of `ConsentRequest`, `ConsentResponse`, and
-> `ConsentRevocation` all gained a mandatory 32-byte
-> `session_fingerprint` field. draft-02r2 and draft-03 peers cannot
-> verify each other's signed consent messages. The underlying envelope
-> layout (§1–§11) is unchanged.
+> **Status**: draft-04 (2026-11-28). Corresponds to `xenia-wire
+> 0.2.0-alpha.10` (pre-release). **Breaking rekey key-schedule change** —
+> the installed 32-byte session key is now a base key; after generation
+> zero, the effective ChaCha20-Poly1305 traffic key is derived from the
+> base key and a checked rekey generation. The envelope layout and 12-byte
+> nonce are unchanged, but draft-03 peers cannot open draft-04 ciphertext
+> after a rekey. Both peers must upgrade together.
 >
-> draft-03 closes the last two items flagged at the end of draft-02r1:
-> mandatory session binding on signed consent bodies (§12.3.1) and a
-> normative duplicate/conflict transition table for the consent state
-> machine (§12.6). See Appendix B for the full change list.
+> draft-04 retains the mandatory signed-consent `session_fingerprint`
+> schema and transition table introduced in draft-03, but binds the
+> fingerprint to the effective generation-specific AEAD traffic key.
+> Historical base-key reactivation therefore cannot recreate an earlier
+> AEAD key or consent fingerprint within one live Session generation
+> history. See Appendix B for the version history and claim boundaries.
 >
 > Pre-alpha — the format is subject to breaking change in subsequent
 > drafts. Reviewers: please open an issue for any remaining ambiguity;
@@ -74,21 +76,24 @@ protocol codifies the terms of that hospitality cryptographically.
 
 ### 1.4 Version
 
-This document specifies **draft-03** of the wire protocol — a breaking
-revision of draft-02r2 at the signed-consent-body layer. The envelope
-layout (§2) and nonce construction (§3) are unchanged. draft-03 adds
-a mandatory 32-byte `session_fingerprint` field to all three signed
-consent bodies (§12.3 / §12.3.1) and pins a normative transition
-table for the consent state machine (§12.6). The spec version is
-independent of the `xenia-wire` crate version; the mapping from crate
-version to wire draft is recorded in Appendix B.
+This document specifies **draft-04**, a breaking revision of draft-03
+at the rekey traffic-key schedule and consent-fingerprint derivation
+layers. The envelope layout (§2), 12-byte nonce construction (§3), and
+signed-consent body field layout are unchanged. Generation zero preserves
+the existing initial AEAD key bytes; every later distinct key installation
+uses the generation-specific effective AEAD key specified in §6.4. The
+consent fingerprint in §12.3.1 is now derived from that effective key.
+Therefore draft-03 and draft-04 peers are interoperable before the first
+rekey, but MUST NOT exchange post-rekey encrypted traffic across drafts.
+The spec version is independent of the `xenia-wire` crate version; the
+mapping from crate version to wire draft is recorded in Appendix B.
 
 ### 1.4.1 Draft compatibility
 
-| Range of sections | Wire-level compatibility (draft-03) |
+| Range of sections | Wire-level compatibility (draft-04) |
 |-------------------|-------------------------------------|
-| §1 – §11 (core wire) | Unchanged from draft-01 / draft-02 / draft-02r1 / draft-02r2. Any draft's receiver and sender interoperate for application `FRAME` / `INPUT` / `FRAME_LZ4` payloads. |
-| §12 (consent ceremony) | **draft-03 is NOT wire-compatible with earlier drafts at the signed-body layer.** draft-03 adds a mandatory 32-byte `session_fingerprint` field to `ConsentRequestCore`, `ConsentResponseCore`, and `ConsentRevocationCore` (§12.3 / §12.3.1). A draft-02r2 receiver cannot bincode-deserialize a draft-03 consent body (and vice-versa). The envelope sealing remains identical; only the inner signed structures changed. |
+| §1 – §11 (core envelope) | Envelope field layout and nonce bytes are unchanged. Generation-zero traffic is byte-compatible. After a distinct rekey, draft-04 derives a generation-specific effective AEAD key; a draft-03 peer uses the installed base key directly, so post-rekey ciphertext is incompatible and MUST NOT be mixed. |
+| §12 (consent ceremony) | Signed body fields and transition table are unchanged from draft-03. The `session_fingerprint` derivation changes to use the effective generation-specific AEAD key; post-rekey consent signatures are therefore not interchangeable across drafts. |
 | Payload types `0x20`/`0x21`/`0x22` | Same wire codes as draft-02. A draft-01 receiver that encounters these types still treats them as unknown-reserved per §4.3 (no change). |
 
 ### 1.4.2 When to bump the draft
@@ -97,10 +102,10 @@ Breaking changes to any of the following MUST bump the draft version:
 
 - Envelope layout or field order.
 - Nonce construction.
-- AEAD algorithm or associated-data handling.
+- AEAD algorithm, associated-data handling, or session-key derivation/rekey schedule.
 - Replay-window semantics.
 - Payload type registry reassignments (not additions).
-- Canonical encoding of signed consent bodies (§12.3).
+- Canonical encoding or derivation semantics of signed consent bodies (§12.3 / §12.3.1).
 
 Adding new payload types in the reserved ranges (§4.2) or new
 purely-additive consent fields with `Option<...>` defaults is not a
@@ -187,14 +192,19 @@ be constructed as follows:
   > byte 6.
 
   The counter starts at `0` when a key is installed and increments
-  by 1 on each seal. It resets to `0` on rekey (see §6.4).
+  by 1 on each seal. It resets to `0` on rekey (see §6.4). The
+  effective AEAD traffic key is generation-scoped as specified in
+  §6.4; reusing the same installed base-key bytes in a later generation
+  does not reuse the earlier effective AEAD key.
 
 ### 3.1 Uniqueness requirement
 
-For a given session key, each nonce MUST be unique. A nonce reuse
-under ChaCha20-Poly1305 catastrophically breaks confidentiality and
-integrity (the same key-nonce pair encrypting two plaintexts yields
-the key from the XOR of the ciphertexts).
+For a given **effective AEAD traffic key**, each nonce MUST be unique.
+A nonce reuse under ChaCha20-Poly1305 catastrophically breaks
+confidentiality and integrity (the same key-nonce pair encrypting two
+plaintexts reveals the XOR of the plaintexts). The 32-byte key supplied
+to `Session::install_key` is a base key; §6.4 defines the effective
+traffic key used by ChaCha20-Poly1305.
 
 The nonce layout ensures uniqueness as long as:
 
@@ -203,8 +213,8 @@ The nonce layout ensures uniqueness as long as:
 2. `epoch` is random per session (further defense against accidental
    `source_id` collision).
 3. The session-global `sequence` counter is monotonic on the sender.
-4. The 32-bit sequence does not wrap under a single key.
-   Implementations MUST enforce this boundary. Concretely:
+4. The 32-bit sequence does not wrap under a single effective traffic
+   key. Implementations MUST enforce this boundary. Concretely:
    - Valid sequence values encoded in the nonce are the 2³²
      distinct values in `0..=2³²-1`.
    - Sealing a payload that consumes sequence `2³²-1` (the maximum
@@ -434,8 +444,16 @@ that does not reset the counter.
 ### 6.1 Installation
 
 A session has no key initially. `Session::install_key(key)`
-(Rust reference) installs a 32-byte ChaCha20-Poly1305 key. The
-session's nonce counter resets to `0` on installation.
+(Rust reference) installs a 32-byte base key. The first installation is
+generation 0 and uses that base key directly as the effective AEAD key.
+Each later distinct installation advances the internal key generation
+and uses the generation-specific traffic-key schedule in §6.4. Installing
+the currently active byte-identical base key is a no-op. The nonce counter
+starts at `0` for each new generation.
+
+The method returns `KeyEpochExhausted` without changing session state if
+the internal generation would wrap. The caller must terminate the session
+and establish a fresh authenticated session rather than reusing a generation.
 
 Before a key is installed, seal and open MUST fail:
 
@@ -445,39 +463,91 @@ Before a key is installed, seal and open MUST fail:
 
 ### 6.2 Rekey
 
-Subsequent calls to `install_key(new_key)` perform a rekey:
+Subsequent distinct calls to `install_key(new_key)` perform a rekey:
 
-1. The existing key is moved to `prev_key`.
-2. `prev_key_expires_at` is set to `now + rekey_grace` (default
+1. The existing base key and its generation are moved to the previous-key
+   grace set.
+2. The previous entry's expiry is set to `now + rekey_grace` (default
    5 seconds; implementation-configurable).
-3. The new key becomes current.
-4. The nonce counter resets to `0`.
+3. The checked internal key generation advances by one.
+4. The new base key becomes current and its effective AEAD traffic key is
+   derived using §6.4.
+5. The nonce counter resets to `0`.
 
-During the grace window, the receiver tries AEAD verification
-with the current key first; if that fails, it tries the previous
-key. This allows in-flight envelopes sealed under the old key to
-continue opening successfully for the grace duration.
+During the grace window, the receiver tries the current generation's
+effective key first; if that fails, it tries each retained previous base
+key with the generation attached to that entry. The reference implementation
+retains at most `MAX_PREVIOUS_KEY_EPOCHS = 256` superseded generations.
+This limit is intentionally well above the expected 30–50 previous generations
+under the reference rekey cadence and default 5-second grace.
+
+A new rekey MUST NOT silently evict a still-valid previous key to make room.
+If the live previous-key set is at capacity, `preflight_install_key()` and
+`install_key()` return `PreviousKeyCapacityExceeded` without changing
+the active key, nonce counter, or retained history. The caller MUST terminate
+the session and establish a fresh authenticated session (or configure a
+lower rekey rate / shorter grace before the session begins). An implementation
+MAY choose a different documented capacity, but it MUST remain bounded and
+MUST fail closed rather than evict a key before its grace expires.
+
+This lets in-flight old envelopes continue opening without allowing an
+expired historical base key to recreate its former effective AEAD key when
+reinstalled later. Both peers must advance generations through the same
+authenticated rekey sequence; a generation mismatch fails authentication
+rather than silently falling back to the raw base key.
 
 ### 6.3 Previous-key expiry
 
-After the grace period elapses, the previous key MUST be discarded
-from receiver-side state. A receiver that retains the previous key
-indefinitely reopens the window for cross-rekey replay and defeats
-the forward-secrecy property that rekey provides.
+After the grace period elapses, the previous key MUST no longer be accepted
+for envelope authentication or consent-fingerprint verification. A receiver
+that retains the previous key indefinitely reopens the window for cross-rekey
+replay and defeats the forward-secrecy property that rekey provides.
 
-The Rust reference exposes a `Session::tick()` method that the
-caller invokes periodically to expire the previous key. An
-implementation MAY instead expire inline on each open call —
-either is acceptable as long as the expiry deadline is respected.
+The Rust reference exposes `Session::tick()` for periodic housekeeping and
+also invokes it lazily at the start of `seal()`, `open()`, successful
+`install_key()`, and `observe_consent()`. The read-only consent verification
+helpers additionally check each previous key's expiry timestamp before
+accepting a fingerprint, without changing session state. An implementation
+MAY use periodic or inline expiry, but all key-use and fingerprint-verification
+paths MUST respect the exact configured expiry deadline.
 
 ### 6.4 Nonce counter reset
 
-The nonce counter resets to `0` on rekey. This is safe because
-the AEAD nonce includes the `epoch` byte (unchanged across rekey)
-and the per-session `source_id` — both of which are stable across
-rekey — combined with a new key. The same nonce under a different
-key produces a different ciphertext, so there is no nonce-reuse
-attack across rekey.
+The nonce counter resets to `0` on rekey, but the effective AEAD
+key must also change. The nonce's random `epoch` byte and `source_id`
+remain stable across a rekey, so they do not themselves prevent reuse
+of a historical base key.
+
+The reference key schedule is:
+
+```text
+effective_key(base_key, key_generation):
+  if key_generation == 0:
+    base_key
+  else:
+    BLAKE3_derive_key(
+      context = "xenia-wire/session-aead-key-epoch/v1",
+      input = base_key[32] || key_generation_u32_be[4]
+    )
+```
+
+The generation is the checked, monotonically increasing internal
+`current_key_epoch`; it is also used to scope replay-window state.
+It is not added to the 12-byte nonce. The receiver derives with the
+generation associated with whichever current/previous base key verifies.
+Consequently K1 at generation 0, K2 at generation 1, and K1 reinstalled
+at generation 2 use three distinct effective AEAD keys, even though the
+wire nonce bytes may repeat after the counter resets.
+
+Generation zero intentionally preserves the existing handshake-established
+initial-key vectors. This schedule changes rekey ciphertexts: both endpoints
+must implement it and follow the same authenticated rekey sequence. It does
+not by itself prevent nonce reuse after process restart, VM snapshot rollback,
+cloning a live session, or restoring an old `source_id`/generation tuple.
+Those cases still require a fresh authenticated session or independently
+rollback-resistant generation state (see the broader nonce-uniqueness
+proof obligation in issue #75). Direction-separated keys remain a separate
+requirement.
 
 ---
 
@@ -602,9 +672,8 @@ handshake is undefined.
 
 ## 9. Error taxonomy
 
-The Rust reference exposes a `WireError` enum with four variants.
-An interoperable implementation SHOULD map its own errors onto
-this taxonomy.
+The Rust reference exposes a `WireError` enum. An interoperable
+implementation SHOULD map its own errors onto this taxonomy.
 
 | Variant | Meaning | Caller response |
 |---------|---------|-----------------|
@@ -613,6 +682,8 @@ this taxonomy.
 | `SealFailed` | The underlying AEAD implementation rejected the seal inputs. Should not occur with a valid 32-byte key. | Treat as a bug; investigate. |
 | `OpenFailed` | AEAD verification failed (wrong key, tampered ciphertext, truncated envelope, or the replay window rejected a valid-ciphertext duplicate). | **Drop the envelope and keep the session alive.** Do NOT distinguish sub-cases in production — finer diagnosis leaks timing or structure to an attacker. |
 | `SequenceExhausted` | Sender's nonce counter has reached `2^32`. The next seal would cause catastrophic nonce reuse. | **Rekey before sealing again.** Install a new session key (which resets the counter to `0`); any envelopes still in flight under the old key continue to open during the grace period (§6.2). Failing here is a programming error: the caller disabled or failed to trigger rekey on the configured cadence. |
+| `KeyEpochExhausted` | Internal rekey generation would wrap. | Terminate this session and establish a fresh authenticated session; never wrap or reuse a generation. |
+| `PreviousKeyCapacityExceeded` | 256 still-valid previous traffic-key generations are retained. | Terminate this session and establish a fresh authenticated session. Never evict a still-valid grace key just to complete another rekey. |
 
 ### 9.1 Important: don't leak sub-case distinctions
 
@@ -828,10 +899,10 @@ byte sequence using `core.requester_pubkey`, AND (d) re-derive
 verification failure; callers SHOULD react identically to all
 sub-cases (per §11, do not leak sub-case detail).
 
-#### 12.3.1 Session fingerprint (draft-03, mandatory)
+#### 12.3.1 Session fingerprint (introduced in draft-03; effective-key binding in draft-04)
 
 Every signed consent body carries a 32-byte `session_fingerprint`
-derived locally by each peer from the current AEAD session key. It
+derived locally by each peer from the current effective AEAD traffic key. It
 cryptographically binds the signed body to a specific session AND a
 specific ceremony, preventing replay of a captured `ConsentRequest`
 / `ConsentResponse` / `ConsentRevocation` into a different session
@@ -841,7 +912,7 @@ Derivation (HKDF-SHA-256 per RFC 5869):
 
 ```text
 salt = b"xenia-session-fingerprint-v1"      (28 bytes ASCII)
-ikm  = current AEAD session_key              (32 bytes)
+ikm  = current effective AEAD traffic key     (32 bytes)
 info = source_id || epoch || request_id_be   (8 + 1 + 8 = 17 bytes)
   source_id      : 8 bytes, same as stored on the Session
                    (bytes [0..6] project into the nonce — see §3)
@@ -852,7 +923,7 @@ output = HKDF-SHA-256.expand(PRK(salt, ikm), info, 32)   (32 bytes)
 ```
 
 Both peers derive the same fingerprint from their own copy of the
-session key. On the send side the signer MUST derive the fingerprint
+effective AEAD traffic key. On the send side the signer MUST derive the fingerprint
 and place it in `core.session_fingerprint` before computing the
 signature. On the receive side the verifier MUST re-derive locally
 and compare in constant time; a mismatch MUST be treated the same as
@@ -882,15 +953,17 @@ return leaks timing information about the fingerprint byte-by-byte.
 The reference implementation ships such a loop in
 `src/session.rs::ct_eq_32`.
 
-**Rekey interaction.** The fingerprint binds to the *current* AEAD
-session key. On rekey the fingerprint for the same `request_id`
-changes. Consent messages signed under the old key remain
-verifiable ONLY during the previous-key grace window (§6.2), and
-ONLY against the receiver's prev-key-derived fingerprint.
+**Rekey interaction.** The fingerprint binds to the *current effective*
+AEAD traffic key. Each rekey generation has a distinct effective key, even
+when a historical base key is later reinstalled. Therefore the fingerprint
+for the same `request_id` changes across every genuine generation advance.
+Consent messages signed under the old effective key remain verifiable ONLY
+during the previous-key grace window (§6.2), and ONLY against the receiver's
+previous-generation effective-key fingerprint.
 
 A receiver implementing fingerprint verification during the rekey
 grace window MUST derive fingerprints against **both** the current
-and the previous session keys unconditionally, and MUST combine
+and every still-retained previous-generation effective key unconditionally, and MUST combine
 the constant-time compares with a non-short-circuiting bitwise OR.
 Naïve "derive against current; if no match, derive against prev"
 logic creates a timing distinguisher observable by an on-path
@@ -1340,6 +1413,7 @@ from a non-Rust implementation.
 | **draft-03** | 2026-04-18 | `0.2.0-alpha.1` | **Breaking wire change at the signed-consent-body layer.** Closes the remaining two open-issue items. (i) Mandatory 32-byte `session_fingerprint` field on `ConsentRequestCore`, `ConsentResponseCore`, and `ConsentRevocationCore` (§12.3.1). Derived locally via HKDF-SHA-256 with `salt = "xenia-session-fingerprint-v1"`, `ikm = session_key`, `info = source_id \|\| epoch \|\| request_id_be`. Closes the "loose session binding" gap from draft-02r1 — a signed consent body now binds cryptographically to one session AND one `request_id`. (ii) Normative consent state-machine transition table (§12.6.1) covering all (state, event, request_id) combinations, with three defined protocol violations surfaced as `ConsentViolation::{RevocationBeforeApproval, ContradictoryResponse, StaleResponseForUnknownRequest}` carried by a new `WireError::ConsentProtocolViolation`. (iii) §12.6.2 UI guidance for "change of mind" flows: use `ConsentRevocation`, not a contradictory `ConsentResponse`. The envelope layout (§1–§11) is unchanged; draft-03 consent messages cannot be verified by pre-draft-03 peers because the canonical signed bytes differ. |
 | draft-03 (hardening) | 2026-04-18 | `0.2.0-alpha.2` | No wire or API change; two receiver-side additions landed in the crate without spec-surface changes: rekey-aware fingerprint verify probing both current and previous keys during grace window; cargo-fuzz target for `observe_consent`; violation-event-sequence test vectors 10/11/12. |
 | draft-03 (hardening) | 2026-04-18 | `0.2.0-alpha.3` | No wire or API change; SPEC §12.3.1 tightened: dual fingerprint derivation during rekey grace is now a MUST (closes a timing distinguisher — one HKDF on match vs two on mismatch leaks which epoch signed); §12.3.1 gained a "design-evolution" note on the current-key vs initial-key choice; §12.6 `LegacyBypass` documented bluntly as intentional compatibility mode; Appendix A vectors 07/08 relabeled draft-03 (stale caption). |
+| **draft-04** | 2026-11-28 | `0.2.0-alpha.10` | **Breaking rekey key-schedule change.** Generation zero preserves the installed base key; every later generation derives a BLAKE3 context-separated effective AEAD key from the base key and checked generation. Reinstalling a historical base key cannot recreate its former traffic key. Consent fingerprints derive from the effective generation-specific key. Envelope and nonce layouts are unchanged, but post-rekey ciphertext is not interoperable with draft-03; both peers must upgrade together. Adds `KeyEpochExhausted`, 256-entry bounded previous-key history with `PreviousKeyCapacityExceeded`, lazy grace expiry at seal/open/consent boundaries, and K1 → K2 → K1 / expiry regression coverage. |
 
 ---
 

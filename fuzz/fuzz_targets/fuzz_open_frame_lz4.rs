@@ -19,14 +19,14 @@ use xenia_wire::{open_frame_lz4, seal_frame_lz4, Frame, Session};
 fuzz_target!(|data: &[u8]| {
     // Surface 1: arbitrary bytes into the open path (bomb / malformed).
     let mut open_session = Session::with_source_id([0; 8], 0);
-    open_session.install_key([0xAB; 32]);
+    open_session.install_key([0xAB; 32]).expect("fuzz key install");
     let _ = open_frame_lz4(data, &mut open_session);
 
     // Surface 2: honest round trip with the fuzz bytes as payload.
     let mut seal_session = Session::with_source_id([1; 8], 0);
-    seal_session.install_key([0xCD; 32]);
+    seal_session.install_key([0xCD; 32]).expect("fuzz key install");
     let mut recv_session = Session::with_source_id([1; 8], 0);
-    recv_session.install_key([0xCD; 32]);
+    recv_session.install_key([0xCD; 32]).expect("fuzz key install");
 
     let frame = Frame {
         frame_id: 1,

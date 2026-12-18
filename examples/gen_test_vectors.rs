@@ -56,7 +56,7 @@ const FIXED_EPOCH: u8 = 0x42;
 
 fn deterministic_session() -> Session {
     let mut s = Session::with_source_id(FIXED_SOURCE_ID, FIXED_EPOCH);
-    s.install_key(FIXED_KEY);
+    s.install_key(FIXED_KEY).expect("test key installation");
     s
 }
 

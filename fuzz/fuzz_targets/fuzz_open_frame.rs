@@ -11,6 +11,6 @@ use xenia_wire::{Session, open_frame};
 
 fuzz_target!(|data: &[u8]| {
     let mut session = Session::with_source_id([0; 8], 0);
-    session.install_key([0xAB; 32]);
+    session.install_key([0xAB; 32]).expect("fuzz key install");
     let _ = open_frame(data, &mut session);
 });

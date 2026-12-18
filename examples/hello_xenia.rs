@@ -15,9 +15,8 @@ fn main() {
 
     let mut sender = Session::new();
     let mut receiver = Session::new();
-    sender.install_key(key);
-    receiver.install_key(key);
-
+    sender.install_key(key).expect("test key installation");
+    receiver.install_key(key).expect("test key installation");
     let frame = Frame {
         frame_id: 1,
         timestamp_ms: 1_700_000_000_000,

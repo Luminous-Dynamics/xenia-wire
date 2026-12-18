@@ -60,7 +60,7 @@ fuzz_target!(|input: Input| {
     } else {
         Session::new()
     };
-    s.install_key([0x42; 32]);
+    s.install_key([0x42; 32]).expect("fuzz key install");
 
     for fe in &input.events {
         let event = fe.to_event();

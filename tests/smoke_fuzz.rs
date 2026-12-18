@@ -21,7 +21,7 @@ use xenia_wire::Session;
 const SEED: u64 = 0xFACE_FEED_DEAD_BEEF;
 
 fn install_key(session: &mut Session, key: [u8; 32]) {
-    session.install_key(key);
+    session.install_key(key).expect("test key installation");
 }
 
 #[test]

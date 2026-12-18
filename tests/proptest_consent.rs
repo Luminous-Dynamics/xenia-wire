@@ -25,7 +25,7 @@ use xenia_wire::{Frame, Session, WireError, seal_frame};
 
 fn session_with_key() -> Session {
     let mut s = Session::builder().require_consent(true).build();
-    s.install_key([0x42; 32]);
+    s.install_key([0x42; 32]).expect("test key installation");
     s
 }
 

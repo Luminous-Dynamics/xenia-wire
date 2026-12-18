@@ -19,8 +19,8 @@ fn make_frame(size: usize) -> Frame {
 fn paired_sessions(key: [u8; 32]) -> (Session, Session) {
     let mut sender = Session::new();
     let mut receiver = Session::new();
-    sender.install_key(key);
-    receiver.install_key(key);
+    sender.install_key(key).expect("sender key install");
+    receiver.install_key(key).expect("receiver key install");
     (sender, receiver)
 }
 
