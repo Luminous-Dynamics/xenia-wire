@@ -1247,7 +1247,9 @@ mod tests {
     #[test]
     fn rekey_generation_exhaustion_fails_without_mutating_the_active_key() {
         let mut session = Session::new();
-        session.install_key([0x11; 32]).expect("initial key install");
+        session
+            .install_key([0x11; 32])
+            .expect("initial key install");
         session.current_key_epoch = u32::MAX;
         session.nonce_counter = 7;
 
@@ -1521,7 +1523,9 @@ mod tests {
         for generation in 1..=MAX_PREVIOUS_KEY_EPOCHS as u64 {
             let mut key = [0u8; 32];
             key[..8].copy_from_slice(&generation.to_le_bytes());
-            session.install_key(key).expect("within previous-key capacity");
+            session
+                .install_key(key)
+                .expect("within previous-key capacity");
         }
 
         assert_eq!(session.prev_keys.len(), MAX_PREVIOUS_KEY_EPOCHS);
@@ -1560,17 +1564,13 @@ mod tests {
     fn consent_fingerprint_verification_masks_expired_previous_key_without_tick() {
         let grace = Duration::from_millis(10);
         let mut session = Session::with_source_id([9; 8], 0x14).with_rekey_grace(grace);
-        session
-            .install_key([0xE5; 32])
-            .expect("initial key");
+        session.install_key([0xE5; 32]).expect("initial key");
         let request_id = 77;
         let old_fingerprint = session
             .session_fingerprint(request_id)
             .expect("initial fingerprint");
 
-        session
-            .install_key([0xF6; 32])
-            .expect("rekey");
+        session.install_key([0xF6; 32]).expect("rekey");
         assert!(
             session.verify_fingerprint_either_epoch(request_id, &old_fingerprint),
             "the previous fingerprint remains valid during grace"
@@ -1594,17 +1594,13 @@ mod tests {
         let mut sender = Session::with_source_id([7; 8], 0x12);
         let mut receiver =
             Session::with_source_id([7; 8], 0x12).with_rekey_grace(Duration::from_millis(10));
-        sender
-            .install_key([0xA1; 32])
-            .expect("initial sender key");
+        sender.install_key([0xA1; 32]).expect("initial sender key");
         receiver
             .install_key([0xA1; 32])
             .expect("initial receiver key");
 
         let sealed_old = sender.seal(b"old-generation", 0x10).unwrap();
-        receiver
-            .install_key([0xB2; 32])
-            .expect("receiver rekey");
+        receiver.install_key([0xB2; 32]).expect("receiver rekey");
         assert_eq!(receiver.prev_keys.len(), 1);
 
         std::thread::sleep(Duration::from_millis(30));
@@ -1619,12 +1615,8 @@ mod tests {
     fn seal_lazily_reaps_expired_previous_keys() {
         let mut session =
             Session::with_source_id([8; 8], 0x13).with_rekey_grace(Duration::from_millis(10));
-        session
-            .install_key([0xC3; 32])
-            .expect("initial key");
-        session
-            .install_key([0xD4; 32])
-            .expect("rekey");
+        session.install_key([0xC3; 32]).expect("initial key");
+        session.install_key([0xD4; 32]).expect("rekey");
         assert_eq!(session.prev_keys.len(), 1);
 
         std::thread::sleep(Duration::from_millis(30));
